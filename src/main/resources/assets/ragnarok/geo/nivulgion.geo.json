@@ -594,7 +594,7 @@
 				{
 					"name": "bone63",
 					"parent": "body1_2",
-					"pivot": [0, 159, 0]
+					"pivot": [0, 159, -61]
 				},
 				{
 					"name": "bone64",
