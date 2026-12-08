@@ -71,6 +71,13 @@ public class VolcanicSerpentPartEntity
                     EntityDataSerializers.FLOAT
             );
 
+    // 第二形態かどうか。親(頭→前の節)から1節ずつ受け継ぐので、青い発光が頭から尻尾へ波のように広がる
+    private static final EntityDataAccessor<Boolean> PHASE_TWO =
+            SynchedEntityData.defineId(
+                    VolcanicSerpentPartEntity.class,
+                    EntityDataSerializers.BOOLEAN
+            );
+
     public VolcanicSerpentPartEntity(
             EntityType<? extends VolcanicSerpentPartEntity> type,
             Level level
@@ -96,6 +103,7 @@ public class VolcanicSerpentPartEntity
         this.entityData.define(TAIL, false);
         this.entityData.define(BODY_INDEX, 0);
         this.entityData.define(FOLLOW_DISTANCE, 1.0F);
+        this.entityData.define(PHASE_TWO, false);
     }
 
     // --------------------------------------------------
@@ -144,6 +152,10 @@ public class VolcanicSerpentPartEntity
 
     public int getBodyIndex() {
         return this.entityData.get(BODY_INDEX);
+    }
+
+    public boolean isPhaseTwo() {
+        return this.entityData.get(PHASE_TWO);
     }
 
     public void setFollowDistance(float distance) {
@@ -222,6 +234,13 @@ public class VolcanicSerpentPartEntity
 
         this.entityData.set(PARENT_ENTITY_ID, parent.getId());
         this.setNoGravity(true);
+
+        boolean parentPhaseTwo = parent instanceof VolcanicSerpentEntity serpent
+                ? serpent.isPhaseTwo()
+                : parent instanceof VolcanicSerpentPartEntity part && part.isPhaseTwo();
+        if (parentPhaseTwo != this.isPhaseTwo()) {
+            this.entityData.set(PHASE_TWO, parentPhaseTwo);
+        }
 
         // Use the parent's previous pose so each segment follows the path it took.
         double angle = Math.toRadians(

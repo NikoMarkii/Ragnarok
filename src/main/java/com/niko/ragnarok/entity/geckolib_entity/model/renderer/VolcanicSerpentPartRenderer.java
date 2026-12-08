@@ -14,6 +14,7 @@ public class VolcanicSerpentPartRenderer
     public VolcanicSerpentPartRenderer(EntityRendererProvider.Context context) {
         super(context, new VolcanicSerpentPartModel());
         this.shadowRadius = 1.5F;
+        addRenderLayer(new VolcanicSerpentGlowLayer<>(this, VolcanicSerpentPartEntity::isPhaseTwo, VolcanicSerpentPartEntity::getBodyIndex));
     }
 
     @Override

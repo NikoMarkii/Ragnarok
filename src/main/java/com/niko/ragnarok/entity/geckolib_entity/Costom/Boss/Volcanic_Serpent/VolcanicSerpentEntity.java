@@ -2,8 +2,10 @@ package com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.Volcanic_Serpent;
 
 import com.niko.ragnarok.entity.Boss_Monster;
 import com.niko.ragnarok.entity.RagnarokEntities;
+import com.niko.ragnarok.entity.others.VolcanicSerpentBreath;
 import com.niko.ragnarok.entity.others.VolcanicSerpentPathNavigation;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.syncher.EntityDataAccessor;
@@ -12,6 +14,7 @@ import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
@@ -19,6 +22,8 @@ import net.minecraft.util.TimeUtil;
 import net.minecraft.util.valueproviders.UniformInt;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageTypes;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntitySelector;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
@@ -52,7 +57,6 @@ import net.minecraft.world.phys.Vec3;
 import software.bernie.geckolib.animatable.GeoEntity;
 import software.bernie.geckolib.core.animatable.instance.AnimatableInstanceCache;
 import software.bernie.geckolib.core.animation.AnimatableManager;
-import software.bernie.geckolib.core.animation.Animation;
 import software.bernie.geckolib.core.animation.AnimationController;
 import software.bernie.geckolib.core.animation.AnimationState;
 import software.bernie.geckolib.core.animation.RawAnimation;
@@ -68,6 +72,33 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+/**
+ * ヴォルカニックサーペント - 胴体パーツを引き連れる水棲/溶岩棲のボス
+ *
+ * 攻撃パターン(ATTACK_STATE の値 → 再生アニメ):
+ * - ATTACK_BITE         : 噛みつき       (attack1 / 発生17tick)
+ * - ATTACK_ROAR         : 咆哮           (roar    / 10tick目に衝撃波)
+ * - ATTACK_BREATH       : ブレス         (attack2 / 10〜50tickで噴射)
+ * - ATTACK_CHARGE_AIM/DASH : 突進        (アニメなし)
+ * - ATTACK_JUMP_BITE    : ジャンプ噛みつき (attack1)
+ * - ATTACK_BEAM         : 青い極太ビーム (attack2 / 第二形態のみ・ブレスと同じ10〜50tick)
+ *
+ * ■ 第二形態 (HP50%以下 / 回復して50%を超えると第一形態に戻る)
+ * - 移行時は咆哮アニメの演出(10tick目に見た目が切り替わる・演出中は無敵)。第二形態はNBT保存されるので再演出なし
+ * - 発光が青くなる / ブレスが青くなり弱体化を付与 / ビーム追加 / 突進が連続になる(突進の間に5tickの硬直)
+ *
+ * ■ 設計方針（GradiusEntity と同じ構成）
+ * 1) 「サーバー側の状態」と「見た目（アニメーション）」を分離する
+ *    Goalの内部変数はクライアントから見えないため、攻撃の種類は
+ *    ATTACK_STATE(SynchedEntityData)として同期し、AnimationControllerは
+ *    その同期値だけを見て再生するアニメーションを決める。
+ *    (triggerAnim は使わない)
+ * 2) 攻撃の流れは SerpentCombatAttackGoal 1つにまとめる
+ *    attackTimer と「発生tick/終了tick」の定数で進行を管理する。
+ * 3) forceFinishAttack で「出した攻撃は最後まで再生する」を保証する
+ *    ターゲットを見失っても途中でぶつ切りにせず、ただし
+ *    noTargetFreezeTicks のタイムアウトで永久に固まるのを防ぐ。
+ */
 public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, NeutralMob {
 
     // 胴体12個 + 尻尾1個
@@ -91,13 +122,19 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
     public static final int ATTACK_CHARGE_AIM = 4;
     public static final int ATTACK_CHARGE_DASH = 5;
     public static final int ATTACK_JUMP_BITE = 6;
+    public static final int ATTACK_BEAM = 7;
 
-    private static final RawAnimation ANIM_ROAR =
-            RawAnimation.begin().then("roar", Animation.LoopType.PLAY_ONCE);
-    private static final RawAnimation ANIM_ATTACK1 =
-            RawAnimation.begin().then("attack1", Animation.LoopType.PLAY_ONCE);
-    private static final RawAnimation ANIM_ATTACK2 =
-            RawAnimation.begin().then("attack2", Animation.LoopType.PLAY_ONCE);
+    // 第二形態の設定
+    public static final float PHASE_TWO_HEALTH_RATIO = 0.5F;
+    // 突進の追加回数(第二形態では 1回目 + 2〜3回追加 = 計3〜4連続)
+    public static final int PHASE_TWO_EXTRA_CHARGES_MIN = 2;
+    public static final int PHASE_TWO_EXTRA_CHARGES_RANDOM = 2;
+    // 連続突進の間に挟む硬直(tick)。この間に横へ避けられる
+    public static final int PHASE_TWO_CHARGE_GAP_TICKS = 5;
+    // ビームの狙い点がターゲットに追いつく速さ(1tickあたりの補間率。小さいほど遅れる)
+    public static final double BEAM_AIM_LERP = 0.08D;
+    // ビーム中に頭が下を向ける最大角度(度)。これより下には傾けない
+    public static final float BEAM_MAX_DOWN_PITCH = 10.0F;
 
     private static final UniformInt PERSISTENT_ANGER_TIME = TimeUtil.rangeOfSeconds(30, 45);
 
@@ -119,8 +156,23 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                     EntityDataSerializers.INT
             );
 
+    private static final EntityDataAccessor<Boolean> PHASE_TWO =
+            SynchedEntityData.defineId(
+                    VolcanicSerpentEntity.class,
+                    EntityDataSerializers.BOOLEAN
+            );
+
+    // ビーム描画用：噴射中の経過tick(それ以外は -1)。クライアントのビーム描画の太さ・消え際に使う
+    private static final EntityDataAccessor<Integer> BEAM_TICK =
+            SynchedEntityData.defineId(
+                    VolcanicSerpentEntity.class,
+                    EntityDataSerializers.INT
+            );
+
     private final AnimatableInstanceCache cache =
             GeckoLibUtil.createInstanceCache(this);
+    // クライアント側(描画側)専用：直前に再生したATTACK_STATE。変化を検出してアニメを頭から再生し直すために使う
+    private int previousAttackState = 0;
     private boolean usingSwimNavigation;
     private boolean partsSpawned;
     private int breachCooldown;
@@ -131,6 +183,10 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
     private int breathCooldown;
     private int chargeCooldown;
     private int jumpBiteCooldown;
+    private int beamCooldown;
+    private boolean pendingPhaseRoar;
+    // 形態移行の咆哮を再生している間 true(無敵)。保存しない
+    private boolean transforming;
     private int consecutiveBites;
     private int retreatTicks;
     private boolean preferLongRangeAfterAction;
@@ -172,6 +228,8 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         this.entityData.define(FIRST_PART_UUID, Optional.empty());
         this.entityData.define(DATA_REMAINING_ANGER_TIME, 0);
         this.entityData.define(ATTACK_STATE, ATTACK_NONE);
+        this.entityData.define(PHASE_TWO, false);
+        this.entityData.define(BEAM_TICK, -1);
     }
 
     @Override
@@ -230,12 +288,15 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         if (this.jumpBiteCooldown > 0) {
             this.jumpBiteCooldown--;
         }
+        if (this.beamCooldown > 0) {
+            this.beamCooldown--;
+        }
         if (this.retreatTicks > 0) {
             this.retreatTicks--;
         }
 
         // 飛び出し中の空中では速度ベクトルに合わせて上下角を傾ける
-        if (!inLiquid && !this.onGround() && state != ATTACK_CHARGE_AIM && state != ATTACK_BREATH && state != ATTACK_ROAR) {
+        if (!inLiquid && !this.onGround() && state != ATTACK_CHARGE_AIM && state != ATTACK_BREATH && state != ATTACK_BEAM && state != ATTACK_ROAR) {
             Vec3 motion = this.getDeltaMovement();
             double horiz = motion.horizontalDistance();
             if (horiz > 0.05D || Math.abs(motion.y) > 0.05D) {
@@ -250,6 +311,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         if (!this.level().isClientSide) {
             this.updatePersistentAnger((ServerLevel) this.level(), true);
             this.ensurePartsExist();
+            this.updatePhase();
         }
     }
 
@@ -259,6 +321,79 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
     public void setAttackState(int state) {
         this.entityData.set(ATTACK_STATE, state);
+        if (state != ATTACK_BEAM) {
+            this.entityData.set(BEAM_TICK, -1);
+        }
+    }
+
+    public boolean isPhaseTwo() {
+        return this.entityData.get(PHASE_TWO);
+    }
+
+    public int getBeamTick() {
+        return this.entityData.get(BEAM_TICK);
+    }
+
+    public void setBeamTick(int tick) {
+        this.entityData.set(BEAM_TICK, tick);
+    }
+
+    public boolean isFiringBeam() {
+        int beamTick = this.getBeamTick();
+        return this.isAlive()
+                && this.getAttackState() == ATTACK_BEAM
+                && beamTick >= VolcanicSerpentBreath.FIRE_START_TICK
+                && beamTick < VolcanicSerpentBreath.FIRE_END_TICK;
+    }
+
+    /**
+     * 体力が半分以下で第二形態へ、半分を超えて回復したら第一形態へ戻る。
+     * 第一→第二は変身咆哮(SerpentCombatAttackGoal)の10tick目に PHASE_TWO が切り替わる。
+     * 第二形態の状態は NBT に保存されるため、セーブ/ロード後に演出は再生されない。
+     */
+    private void updatePhase() {
+        if (!this.isAlive() || this.transforming) {
+            return;
+        }
+        boolean belowHalf = this.getHealth() <= this.getMaxHealth() * PHASE_TWO_HEALTH_RATIO;
+        if (!this.isPhaseTwo()) {
+            // 咆哮が途中で中断されても、次のtickでまた予約される
+            this.pendingPhaseRoar = belowHalf;
+        } else if (!belowHalf) {
+            // 回復して半分を超えたので第一形態へ(演出なし)
+            this.entityData.set(PHASE_TWO, false);
+            this.pendingPhaseRoar = false;
+        }
+    }
+
+    /** 変身咆哮の10tick目に呼ばれる。見た目(青い発光など)がここで切り替わる */
+    private void completeTransformation() {
+        this.entityData.set(PHASE_TWO, true);
+        this.pendingPhaseRoar = false;
+        this.chargeCooldown = 0;
+        this.beamCooldown = 0;
+
+        this.level().playSound(null, this.getX(), this.getY(), this.getZ(),
+                SoundEvents.ENDER_DRAGON_GROWL, SoundSource.HOSTILE, 4.0F, 0.6F);
+        if (this.level() instanceof ServerLevel serverLevel) {
+            serverLevel.sendParticles(ParticleTypes.SOUL_FIRE_FLAME,
+                    this.getX(), this.getY(0.5D), this.getZ(), 80, 2.5D, 1.5D, 2.5D, 0.15D);
+            serverLevel.sendParticles(ParticleTypes.EXPLOSION,
+                    this.getX(), this.getY(0.5D), this.getZ(), 3, 1.5D, 1.0D, 1.5D, 0.0D);
+        }
+    }
+
+    /** ビームが画面外の頭からでも見えるよう、描画カリング範囲をビーム分だけ広げる */
+    @Override
+    public AABB getBoundingBoxForCulling() {
+        AABB bounds = super.getBoundingBoxForCulling();
+        if (this.isFiringBeam()) {
+            Vec3 start = this.position();
+            Vec3 dir = Vec3.directionFromRotation(this.getXRot(), this.getYRot());
+            bounds = bounds.minmax(new AABB(start, start.add(dir.scale(VolcanicSerpentBreath.BEAM_RANGE)))
+                    .inflate(VolcanicSerpentBreath.BEAM_RADIUS + 2.0D));
+        }
+        return bounds;
     }
 
     public boolean isInFluid() {
@@ -365,6 +500,8 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         super.addAdditionalSaveData(tag);
         this.addPersistentAngerSaveData(tag);
         tag.putBoolean("PartsSpawned", this.partsSpawned);
+        tag.putBoolean("PhaseTwo", this.isPhaseTwo());
+        tag.putInt("BeamCooldown", this.beamCooldown);
         UUID firstPartUUID = this.getFirstPartUUID();
         if (firstPartUUID != null) {
             tag.putUUID("FirstPartUUID", firstPartUUID);
@@ -376,6 +513,8 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         super.readAdditionalSaveData(tag);
         this.readPersistentAngerSaveData(this.level(), tag);
         this.partsSpawned = tag.getBoolean("PartsSpawned");
+        this.entityData.set(PHASE_TWO, tag.getBoolean("PhaseTwo"));
+        this.beamCooldown = Math.max(0, tag.getInt("BeamCooldown"));
         if (tag.hasUUID("FirstPartUUID")) {
             this.setFirstPartUUID(tag.getUUID("FirstPartUUID"));
             this.partsSpawned = true;
@@ -472,6 +611,10 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
     @Override
     public boolean isInvulnerableTo(DamageSource source) {
+        // 形態移行の演出中は無敵(/kill などの即死は通す)
+        if (this.transforming && !source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
+            return true;
+        }
         return source.is(DamageTypes.IN_WALL)
                 || source.is(DamageTypes.FALL)
                 || super.isInvulnerableTo(source);
@@ -511,12 +654,43 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
     // GeckoLib Animations
     // --------------------------------------------------
 
+    // ここは完全にクライアント側（描画側）のロジック。
+    // 参照しているのは getAttackState() という「同期された値」だけで、
+    // SerpentCombatAttackGoal の内部変数(attackTimer等)は絶対に見ない。
+    // ATTACK_STATE が変わった瞬間に forceAnimationReset() で頭から再生し直す。
     @Override
     public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
-        controllers.add(new AnimationController<>(this, "attack_controller", 0, state -> PlayState.STOP)
-                .triggerableAnim("attack1", ANIM_ATTACK1)
-                .triggerableAnim("roar", ANIM_ROAR)
-                .triggerableAnim("attack2", ANIM_ATTACK2));
+        controllers.add(new AnimationController<>(this, "action_controller", 3, state -> {
+            int atk = this.getAttackState();
+            String animName = getAttackAnimationName(atk);
+
+            if (animName != null) {
+                if (this.previousAttackState != atk) {
+                    state.getController().forceAnimationReset();
+                    this.previousAttackState = atk;
+                }
+                return state.setAndContinue(RawAnimation.begin().thenPlay(animName));
+            }
+
+            if (this.previousAttackState != 0) {
+                this.previousAttackState = 0;
+                state.getController().forceAnimationReset();
+            }
+            return PlayState.STOP;
+        }));
+    }
+
+    /**
+     * ATTACK_STATE に対応するアニメーション名。アニメーションを持たない状態(突進など)は null
+     */
+    @Nullable
+    private static String getAttackAnimationName(int attackState) {
+        return switch (attackState) {
+            case ATTACK_BITE, ATTACK_JUMP_BITE -> "attack1";
+            case ATTACK_ROAR -> "roar";
+            case ATTACK_BREATH, ATTACK_BEAM -> "attack2";
+            default -> null;
+        };
     }
 
     @Override
@@ -545,6 +719,32 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         float targetPitch = Mth.clamp((float) (-Mth.atan2(dy, horiz) * Mth.RAD_TO_DEG), -70.0F, 70.0F);
         this.setXRot(rotLerpAngle(this.getXRot(), targetPitch, maxPitchTurn));
         this.getLookControl().setLookAt(target, maxYawTurn, maxPitchTurn);
+    }
+
+    /** 指定した点へ向く。下向きの角度は maxDownPitch まで(LookControl に渡す点も同じ範囲に収める) */
+    private void faceAimSmoothly(Vec3 aim, float yawStep, float pitchStep, float maxDownPitch) {
+        double dx = aim.x - this.getX();
+        double dz = aim.z - this.getZ();
+        double eyeY = this.getEyeY();
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+
+        if (horiz > 0.05D) {
+            float targetYaw = (float) (Mth.atan2(dz, dx) * Mth.RAD_TO_DEG) - 90.0F;
+            float yaw = rotLerpAngle(this.getYRot(), targetYaw, yawStep);
+            this.setYRot(yaw);
+            this.yBodyRot = yaw;
+            this.setYHeadRot(yaw);
+        }
+
+        double dy = aim.y - eyeY;
+        // pitch = -atan2(dy, horiz): 下向き(正)の上限が maxDownPitch になる dy の下限
+        double lowestDy = -Math.tan(Math.toRadians(maxDownPitch)) * horiz;
+        double highestDy = Math.tan(Math.toRadians(70.0D)) * horiz;
+        double clampedDy = Mth.clamp(dy, lowestDy, highestDy);
+
+        float targetPitch = (float) (-Mth.atan2(clampedDy, horiz) * Mth.RAD_TO_DEG);
+        this.setXRot(rotLerpAngle(this.getXRot(), targetPitch, pitchStep));
+        this.getLookControl().setLookAt(aim.x, eyeY + clampedDy, aim.z, yawStep, pitchStep);
     }
 
     private static float rotLerpAngle(float current, float target, float maxDelta) {
@@ -622,23 +822,68 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
     }
 
     /**
-     * ボス5種攻撃の統括ゴール
-     * 1: かみつき(attack1 / 17.6tick発動)
+     * ボス攻撃の統括ゴール（GradiusAttackGoal と同じ構成）
+     * 1: かみつき(attack1 / 17tick目に判定)
      * 2: 咆哮(roar / 10tick目に音・周囲を強く吹き飛ばす・ダメージなし)
-     * 3: ブレス(attack2 / 10~50tick噴射・外標的時は水面へ顔出し)
+     * 3: ブレス(attack2 / 10〜49tickで噴射・50tick目で停止・外標的時は水面へ顔出し)
      * 4: 5tick照準 → 直線突進(液体外では重力適用)
      * 5: ジャンプ噛みつき(噛みつきの派生 / attack1)
+     *
+     * ATTACK_STATE は「見た目の同期用」、activeType は「Goal内部の進行管理用」。
+     * 顔出し中の上昇(ascending)や突進の照準→発射のように、アニメ用の値が
+     * 途中で切り替わる攻撃があるため、進行の分岐は activeType で行う。
      */
     private static class SerpentCombatAttackGoal extends Goal {
         private final VolcanicSerpentEntity serpent;
+
+        // ── タイマー ──
         private int activeType = ATTACK_NONE;
-        private int ticks;
+        private int attackTimer;
         private int jumpSubTicks;
         private int breathSubTicks;
         private boolean ascendingForJump;
         private boolean ascendingForBreath;
         private Vec3 chargeDir = Vec3.ZERO;
         private final Set<Integer> chargeHitIds = new HashSet<>();
+        // 第二形態の連続突進：あと何回続けて突進するか
+        private int chargesRemaining;
+        // 連続突進の間の硬直の残りtick
+        private int chargeGap;
+        // 今の咆哮が第二形態への変身咆哮か
+        private boolean transformRoar;
+        private boolean nextIsTransform;
+        // ビームの狙い点。ターゲットを少し遅れて追う
+        @Nullable
+        private Vec3 beamAimPos;
+
+        // 攻撃を出したら最後まで再生する。ターゲットを見失ってもこのフラグが立っている間はGoalを離さない
+        private boolean forceFinishAttack = false;
+        private int noTargetFreezeTicks = 0;
+
+        // forceFinishAttack中でも、ターゲット不在のままこのtick数を超えたら強制的にあきらめる
+        private static final int MAX_NO_TARGET_FREEZE_TICKS = 20;
+
+        // ── 攻撃発生タイミング(tick) ──
+        private static final int BITE_SOUND = 9;
+        private static final int BITE_HIT = 17;
+        private static final int BITE_END = 18;
+        private static final int ROAR_BLAST = 10;
+        private static final int ROAR_END = 35;
+        // ブレスとビームは同じ attack2 を使うので、タイミングも共通(VolcanicSerpentBreath に定義)
+        private static final int BREATH_START = VolcanicSerpentBreath.FIRE_START_TICK;  // この tick から噴射
+        private static final int BREATH_STOP = VolcanicSerpentBreath.FIRE_END_TICK;     // この tick で噴射停止
+        private static final int BREATH_END = VolcanicSerpentBreath.TOTAL_TICKS;        // attack2 の長さ(3秒)
+        private static final int BREATH_ASCEND_TIMEOUT = 32;
+        private static final int CHARGE_AIM_TICKS = 5;
+        private static final int CHARGE_END = 25;
+        private static final int JUMP_BITE_HIT = 17;
+        private static final int JUMP_BITE_END = 18;
+        private static final int JUMP_ASCEND_TIMEOUT = 28;
+
+        // 攻撃後クールダウン(tick)
+        private static final int COOLDOWN_NORMAL = 14;
+        private static final int COOLDOWN_NORMAL_RANDOM = 10;
+        private static final int COOLDOWN_AFTER_ROAR = 8;
 
         private SerpentCombatAttackGoal(VolcanicSerpentEntity serpent) {
             this.serpent = serpent;
@@ -648,6 +893,11 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         @Override
         public boolean isInterruptable() {
             return false;
+        }
+
+        @Override
+        public boolean requiresUpdateEveryTick() {
+            return true;
         }
 
         @Override
@@ -674,70 +924,69 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
             return true;
         }
 
+        // GradiusAttackGoal は canUse() を継続判定にも使い回しているが、
+        // こちらの canUse() は selectAttack() が連続噛みつき数を加算するなど副作用を持つため、
+        // 継続判定は forceFinishAttack だけを見る（終了は tick() 末尾で false にする）。
         @Override
         public boolean canContinueToUse() {
-            LivingEntity target = this.serpent.getTarget();
-            if (this.activeType == ATTACK_NONE) {
-                return false;
-            }
-            if (target == null || !target.isAlive()) {
-                return this.ticks < 10;
-            }
-
-            return switch (this.activeType) {
-                case ATTACK_BITE -> this.ticks < 18;
-                case ATTACK_ROAR -> this.ticks < 35;
-                case ATTACK_BREATH -> this.ascendingForBreath || this.breathSubTicks < 60;
-                case ATTACK_CHARGE_AIM -> this.ticks < 25;
-                case ATTACK_JUMP_BITE -> this.ascendingForJump || this.jumpSubTicks < 18;
-                default -> false;
-            };
+            return this.forceFinishAttack;
         }
 
         @Override
         public void start() {
-            this.ticks = 0;
+            this.attackTimer = 0;
             this.jumpSubTicks = 0;
             this.breathSubTicks = 0;
             this.ascendingForJump = false;
             this.ascendingForBreath = false;
             this.chargeDir = Vec3.ZERO;
             this.chargeHitIds.clear();
+            this.chargesRemaining = this.activeType == ATTACK_CHARGE_AIM && this.serpent.isPhaseTwo()
+                    ? PHASE_TWO_EXTRA_CHARGES_MIN + this.serpent.getRandom().nextInt(PHASE_TWO_EXTRA_CHARGES_RANDOM)
+                    : 0;
+            this.forceFinishAttack = true;
+            this.noTargetFreezeTicks = 0;
+            this.chargeGap = 0;
+            this.beamAimPos = null;
+            this.transformRoar = this.nextIsTransform && this.activeType == ATTACK_ROAR;
+            this.nextIsTransform = false;
+            if (this.transformRoar) {
+                this.serpent.transforming = true;
+            }
             this.serpent.retreatTicks = 0;
             this.serpent.getNavigation().stop();
 
             if (this.activeType == ATTACK_JUMP_BITE) {
                 if (this.serpent.isInFluid()
                         && isSerpentFluid(this.serpent.level(), this.serpent.blockPosition().above(2))) {
+                    // 液面まで上昇してから発射する（上昇中はアニメなし）
                     this.ascendingForJump = true;
                     this.serpent.setAttackState(ATTACK_NONE);
                 } else {
                     this.beginJumpBiteLaunch();
                 }
-            } else if (this.activeType == ATTACK_BREATH) {
+            } else if (this.activeType == ATTACK_BREATH || this.activeType == ATTACK_BEAM) {
                 LivingEntity target = this.serpent.getTarget();
                 boolean targetOutsideFluid = target != null && !target.isInWater() && !target.isInLava();
                 boolean headSubmerged = isSerpentFluid(this.serpent.level(), this.serpent.blockPosition().above(1))
                         || isSerpentFluid(this.serpent.level(), BlockPos.containing(this.serpent.getMouthPosition()));
                 if (this.serpent.isInFluid() && targetOutsideFluid && headSubmerged) {
+                    // 顔を出すまで上昇してから吐く（上昇中はアニメなし）
                     this.ascendingForBreath = true;
                     this.serpent.setAttackState(ATTACK_NONE);
                 } else {
-                    this.serpent.setAttackState(ATTACK_BREATH);
-                    this.serpent.triggerAnim("attack_controller", "attack2");
+                    this.serpent.setAttackState(this.activeType);
                 }
             } else {
+                // 噛みつき・咆哮・突進照準。アニメは ATTACK_STATE から自動で決まる
                 this.serpent.setAttackState(this.activeType);
-                if (this.activeType == ATTACK_BITE) {
-                    this.serpent.triggerAnim("attack_controller", "attack1");
-                } else if (this.activeType == ATTACK_ROAR) {
-                    this.serpent.triggerAnim("attack_controller", "roar");
-                }
             }
         }
 
         @Override
         public void stop() {
+            // Goalが中断・終了した時のリセット処理。
+            // 一時変数を戻し忘れると次の攻撃に前回の値が残るため、ここで全部初期化する。
             int finishedType = this.activeType;
             this.serpent.setAttackState(ATTACK_NONE);
             this.serpent.setNoGravity(this.serpent.isInFluid());
@@ -749,42 +998,133 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
             if (finishedType == ATTACK_ROAR) {
                 // 咆哮で吹き飛ばした直後は短時間で突進やジャンプ噛みつきへ繋げる
-                this.serpent.globalAttackCooldown = 8;
+                this.serpent.globalAttackCooldown = COOLDOWN_AFTER_ROAR;
                 this.serpent.preferLongRangeAfterAction = true;
                 this.serpent.consecutiveBites = 0;
             } else {
-                this.serpent.globalAttackCooldown = 14 + this.serpent.getRandom().nextInt(10);
+                this.serpent.globalAttackCooldown = COOLDOWN_NORMAL
+                        + this.serpent.getRandom().nextInt(COOLDOWN_NORMAL_RANDOM);
                 if (finishedType != ATTACK_BITE) {
                     this.serpent.preferLongRangeAfterAction = false;
                 }
             }
 
+            this.serpent.transforming = false;
+            this.transformRoar = false;
+            this.nextIsTransform = false;
+            this.chargeGap = 0;
+            this.beamAimPos = null;
             this.activeType = ATTACK_NONE;
+            this.attackTimer = 0;
+            this.jumpSubTicks = 0;
+            this.breathSubTicks = 0;
+            this.ascendingForJump = false;
+            this.ascendingForBreath = false;
+            this.chargeDir = Vec3.ZERO;
+            this.chargeHitIds.clear();
+            this.chargesRemaining = 0;
+            this.forceFinishAttack = false;
+            this.noTargetFreezeTicks = 0;
         }
 
+        // ── メインtick ──
         @Override
         public void tick() {
             LivingEntity target = this.serpent.getTarget();
-            if (target == null) {
-                this.ticks++;
+            if (target == null || !target.isAlive()) {
+                this.handleTargetLost();
+                return;
+            }
+            // ターゲットが有効なのでタイムアウトカウンターをリセット
+            this.noTargetFreezeTicks = 0;
+
+            // 連続突進の間の硬直：止まって向きだけ整える(この間は攻撃を進めない)
+            if (this.chargeGap > 0) {
+                this.chargeGap--;
+                this.serpent.faceTargetSmoothly(target, 30.0F, 20.0F);
+                this.serpent.setDeltaMovement(this.serpent.getDeltaMovement().scale(0.5D));
+                this.serpent.setSpeed(0.0F);
+                this.serpent.setXxa(0.0F);
+                this.serpent.setYya(0.0F);
+                this.serpent.setZza(0.0F);
                 return;
             }
 
+            this.executeAttack(target);
+            this.attackTimer++;
+
+            // タイムラインを出し切ったらGoalを手放す（stop() で状態が全てリセットされる）
+            if (this.isAttackTimelineFinished()) {
+                if (this.activeType == ATTACK_CHARGE_AIM && this.chargesRemaining > 0 && this.serpent.isPhaseTwo()) {
+                    // 第二形態：短い硬直を挟んでから、もう一度照準を合わせて連続突進
+                    this.chargesRemaining--;
+                    this.attackTimer = 0;
+                    this.chargeGap = PHASE_TWO_CHARGE_GAP_TICKS;
+                    this.chargeHitIds.clear();
+                    this.serpent.setAttackState(ATTACK_CHARGE_AIM);
+                    this.serpent.setDeltaMovement(this.serpent.getDeltaMovement().scale(0.3D));
+                } else {
+                    this.forceFinishAttack = false;
+                }
+            }
+        }
+
+        // ターゲットを見失った時の処理
+        private void handleTargetLost() {
+            // 突進・ジャンプ噛みつきは「ターゲットへ向かって動き続ける」演出なので、
+            // 誰もいない方向へ飛び続けないよう即中断する（forceFinishAttackを無視する特別扱い）
+            if (this.activeType == ATTACK_CHARGE_AIM || this.activeType == ATTACK_JUMP_BITE) {
+                if (this.activeType == ATTACK_CHARGE_AIM) {
+                    this.serpent.setDeltaMovement(Vec3.ZERO);
+                }
+                this.forceFinishAttack = false;
+                return;
+            }
+
+            // 噛みつき・咆哮・ブレスはアニメーションを途中でぶつ切りにしたくないので
+            // ATTACK_STATE は維持したまま待つ。ただし戻ってこないまま長引いたら諦める。
+            this.serpent.getNavigation().stop();
+            this.noTargetFreezeTicks++;
+            if (this.noTargetFreezeTicks > MAX_NO_TARGET_FREEZE_TICKS) {
+                this.forceFinishAttack = false;
+            }
+        }
+
+        // 今の攻撃のタイムラインを毎tick進める
+        private void executeAttack(LivingEntity target) {
             switch (this.activeType) {
                 case ATTACK_BITE -> this.tickBite(target);
                 case ATTACK_ROAR -> this.tickRoar(target);
-                case ATTACK_BREATH -> this.tickBreath(target);
+                case ATTACK_BREATH, ATTACK_BEAM -> this.tickBreath(target);
                 case ATTACK_CHARGE_AIM -> this.tickCharge(target);
                 case ATTACK_JUMP_BITE -> this.tickJumpBite(target);
+                default -> { }
             }
+        }
 
-            this.ticks++;
+        // 今の攻撃が最後まで再生し終わったか
+        private boolean isAttackTimelineFinished() {
+            return switch (this.activeType) {
+                case ATTACK_BITE -> this.attackTimer >= BITE_END;
+                case ATTACK_ROAR -> this.attackTimer >= ROAR_END;
+                case ATTACK_BREATH, ATTACK_BEAM -> !this.ascendingForBreath && this.breathSubTicks >= BREATH_END;
+                case ATTACK_CHARGE_AIM -> this.attackTimer >= CHARGE_END;
+                case ATTACK_JUMP_BITE -> !this.ascendingForJump && this.jumpSubTicks >= JUMP_BITE_END;
+                default -> true;
+            };
         }
 
         private int selectAttack(LivingEntity target) {
             double distSqr = this.serpent.distanceToSqr(target);
             double dy = target.getY() - this.serpent.getY();
             RandomSource rand = this.serpent.getRandom();
+
+            // 第二形態に変身した直後は、まず咆哮
+            if (this.serpent.pendingPhaseRoar) {
+                this.serpent.pendingPhaseRoar = false;
+                this.nextIsTransform = true;
+                return ATTACK_ROAR;
+            }
 
             // 1. 相手が液面の上にいるならジャンプ噛みつき優先
             if (this.serpent.jumpBiteCooldown <= 0 && distSqr >= 16.0D && distSqr <= 324.0D) {
@@ -804,7 +1144,8 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 // 2回噛みついた、または一定の確率で一度距離を取ってから突進/ジャンプ噛みつきへ移行
                 boolean hasMidRangeSkill = this.serpent.chargeCooldown <= 0
                         || this.serpent.jumpBiteCooldown <= 0
-                        || this.serpent.breathCooldown <= 0;
+                        || this.serpent.breathCooldown <= 0
+                        || (this.serpent.isPhaseTwo() && this.serpent.beamCooldown <= 0);
                 if (hasMidRangeSkill && (this.serpent.consecutiveBites >= 2 || rand.nextInt(3) == 0)) {
                     this.serpent.consecutiveBites = 0;
                     this.serpent.retreatTicks = 32;
@@ -843,6 +1184,11 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
             if (this.serpent.breathCooldown <= 0 && distSqr >= 30.0D && distSqr <= 484.0D) {
                 candidates.add(ATTACK_BREATH);
             }
+            // 第二形態：青い極太ビーム(射程32ブロック)
+            if (this.serpent.isPhaseTwo() && this.serpent.beamCooldown <= 0 && distSqr >= 30.0D && distSqr <= 900.0D) {
+                candidates.add(ATTACK_BEAM);
+                candidates.add(ATTACK_BEAM);
+            }
             if (this.serpent.roarCooldown <= 0 && distSqr <= 144.0D && !this.serpent.preferLongRangeAfterAction) {
                 candidates.add(ATTACK_ROAR);
             }
@@ -866,7 +1212,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                     1.2D
             );
 
-            if (this.ticks == 9) {
+            if (this.attackTimer == BITE_SOUND) {
                 this.serpent.level().playSound(
                         null,
                         this.serpent.blockPosition(),
@@ -877,7 +1223,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 );
             }
 
-            if (this.ticks == 17) {
+            if (this.attackTimer == BITE_HIT) {
                 this.performBiteDamage(target, 1.0F, 1.0D);
             }
         }
@@ -936,7 +1282,11 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
             this.serpent.setYya(0.0F);
             this.serpent.setZza(0.0F);
 
-            if (this.ticks == 10) {
+            if (this.attackTimer == ROAR_BLAST) {
+                if (this.transformRoar) {
+                    // 10tick目に見た目が第二形態へ切り替わる
+                    this.serpent.completeTransformation();
+                }
                 Vec3 mouth = this.serpent.getMouthPosition();
                 this.serpent.level().playSound(
                         null,
@@ -1003,9 +1353,12 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         }
 
         // --------------------------------------------------
-        // 3. ブレス攻撃 (attack2 / 10tick〜50tickで噴射・外標的時は顔出し)
+        // 3. ブレス / ビーム (どちらも attack2 / 10tick〜50tickで発射・外標的時は顔出し)
+        //    発射位置と向きは breath ボーン(VolcanicSerpentBreath が attack2 の動きまで焼き込み済み)
         // --------------------------------------------------
         private void tickBreath(LivingEntity target) {
+            boolean beam = this.activeType == ATTACK_BEAM;
+
             if (this.ascendingForBreath) {
                 this.serpent.faceTargetSmoothly(target, 16.0F, 14.0F);
                 this.serpent.getMoveControl().setWantedPosition(
@@ -1018,16 +1371,23 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 Vec3 mouth = this.serpent.getMouthPosition();
                 boolean headClear = !isSerpentFluid(this.serpent.level(), BlockPos.containing(mouth))
                         && !isSerpentFluid(this.serpent.level(), this.serpent.blockPosition().above(1));
-                if (headClear || this.ticks >= 32) {
+                if (headClear || this.attackTimer >= BREATH_ASCEND_TIMEOUT) {
                     this.ascendingForBreath = false;
                     this.breathSubTicks = 0;
-                    this.serpent.setAttackState(ATTACK_BREATH);
-                    this.serpent.triggerAnim("attack_controller", "attack2");
+                    this.serpent.setAttackState(this.activeType);
                 }
                 return;
             }
 
-            this.serpent.faceTargetSmoothly(target, 6.0F, 5.5F);
+            // ビームは発射が始まったら旋回をゆっくりにして、横に動けば避けられるようにする
+            boolean beamFiring = beam && this.breathSubTicks >= BREATH_START;
+            float yawStep = beamFiring ? VolcanicSerpentBreath.BEAM_TURN_DEGREES : 6.0F;
+            float pitchStep = beamFiring ? VolcanicSerpentBreath.BEAM_TURN_DEGREES : 5.5F;
+            if (beam) {
+                this.aimBeam(target, beamFiring, yawStep, pitchStep);
+            } else {
+                this.serpent.faceTargetSmoothly(target, yawStep, pitchStep);
+            }
             this.serpent.setSpeed(0.0F);
             this.serpent.setXxa(0.0F);
             this.serpent.setYya(0.0F);
@@ -1046,83 +1406,116 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 this.serpent.setDeltaMovement(motion.scale(0.75D));
             }
 
+            if (beam) {
+                // クライアントのビーム描画用に経過tickを同期
+                this.serpent.setBeamTick(this.breathSubTicks);
+            }
+
+            boolean phaseTwo = this.serpent.isPhaseTwo();
+            // breath ボーンの位置と向き(口の開き具合や頭の傾きを反映)
+            Vec3 origin = VolcanicSerpentBreath.origin(this.serpent, this.breathSubTicks);
+            Vec3 dir = VolcanicSerpentBreath.direction(this.serpent, this.breathSubTicks);
+
             if (this.breathSubTicks == 2) {
                 this.serpent.level().playSound(
                         null,
                         this.serpent.blockPosition(),
-                        SoundEvents.BLAZE_AMBIENT,
+                        phaseTwo ? SoundEvents.GUARDIAN_ATTACK : SoundEvents.BLAZE_AMBIENT,
                         SoundSource.HOSTILE,
                         2.2F,
-                        0.55F
+                        phaseTwo ? 0.5F : 0.55F
                 );
             }
 
-            if (this.breathSubTicks == 10) {
-                Vec3 mouth = this.serpent.getMouthPosition();
+            if (this.breathSubTicks == BREATH_START) {
                 this.serpent.level().playSound(
                         null,
-                        mouth.x, mouth.y, mouth.z,
-                        SoundEvents.GHAST_SHOOT,
+                        origin.x, origin.y, origin.z,
+                        beam ? SoundEvents.BEACON_ACTIVATE : SoundEvents.GHAST_SHOOT,
                         SoundSource.HOSTILE,
-                        2.6F,
-                        0.65F
+                        beam ? 3.5F : 2.6F,
+                        beam ? 0.6F : 0.65F
                 );
             }
 
-            if (this.breathSubTicks >= 10 && this.breathSubTicks <= 50) {
-                Vec3 mouth = this.serpent.getMouthPosition();
-                Vec3 dir = Vec3.directionFromRotation(this.serpent.getXRot(), this.serpent.getYRot()).normalize();
+            if (this.breathSubTicks >= BREATH_START && this.breathSubTicks < BREATH_STOP) {
+                if (beam) {
+                    this.tickBeamFire(origin, dir);
+                } else {
+                    if (this.serpent.level() instanceof ServerLevel serverLevel) {
+                        this.spawnFlashyBreathParticles(serverLevel, origin, dir, phaseTwo);
+                    }
 
-                if (this.serpent.level() instanceof ServerLevel serverLevel) {
-                    this.spawnFlashyBreathParticles(serverLevel, mouth, dir);
-                }
+                    if (this.breathSubTicks % 2 == 0) {
+                        this.serpent.level().playSound(
+                                null,
+                                origin.x, origin.y, origin.z,
+                                SoundEvents.BLAZE_SHOOT,
+                                SoundSource.HOSTILE,
+                                1.5F,
+                                0.65F + this.serpent.getRandom().nextFloat() * 0.25F
+                        );
+                    }
 
-                if (this.breathSubTicks % 2 == 0) {
-                    this.serpent.level().playSound(
-                            null,
-                            mouth.x, mouth.y, mouth.z,
-                            SoundEvents.BLAZE_SHOOT,
-                            SoundSource.HOSTILE,
-                            1.5F,
-                            0.65F + this.serpent.getRandom().nextFloat() * 0.25F
-                    );
-                }
-
-                if (this.breathSubTicks % 4 == 0) {
-                    this.applyBreathConeDamage(mouth, dir);
+                    if (this.breathSubTicks % 4 == 0) {
+                        this.applyBreathConeDamage(origin, dir, phaseTwo);
+                    }
                 }
             }
 
-            if (this.breathSubTicks == 50) {
-                this.serpent.breathCooldown = 140 + this.serpent.getRandom().nextInt(80);
+            if (this.breathSubTicks == BREATH_STOP) {
+                if (beam) {
+                    this.serpent.beamCooldown = 160 + this.serpent.getRandom().nextInt(80);
+                    // ビームの直後にブレスが連続しないようにする
+                    this.serpent.breathCooldown = Math.max(this.serpent.breathCooldown, 60);
+                } else {
+                    this.serpent.breathCooldown = 140 + this.serpent.getRandom().nextInt(80);
+                }
             }
 
             this.breathSubTicks++;
         }
 
-        private void spawnFlashyBreathParticles(ServerLevel serverLevel, Vec3 mouth, Vec3 dir) {
+        /**
+         * ビームの狙い：発射前はターゲットを素早く捉え、発射中は狙い点をターゲットへゆっくり寄せて
+         * 少し遅れて追従する。頭は水平付近までしか下を向かない。
+         */
+        private void aimBeam(LivingEntity target, boolean firing, float yawStep, float pitchStep) {
+            Vec3 targetPos = target.position().add(0.0D, target.getBbHeight() * 0.5D, 0.0D);
+            if (this.beamAimPos == null || !firing) {
+                this.beamAimPos = targetPos;
+            } else {
+                this.beamAimPos = this.beamAimPos.lerp(targetPos, BEAM_AIM_LERP);
+            }
+            this.serpent.faceAimSmoothly(this.beamAimPos, yawStep, pitchStep, BEAM_MAX_DOWN_PITCH);
+        }
+
+        private void spawnFlashyBreathParticles(ServerLevel serverLevel, Vec3 origin, Vec3 dir, boolean phaseTwo) {
             RandomSource rand = this.serpent.getRandom();
+            // 第二形態は青い炎(ソウルファイア)と雪の粒
+            ParticleOptions flame = phaseTwo ? ParticleTypes.SOUL_FIRE_FLAME : ParticleTypes.FLAME;
+            ParticleOptions glob = phaseTwo ? ParticleTypes.SNOWFLAKE : ParticleTypes.LAVA;
 
             for (int i = 0; i < 12; i++) {
                 double speed = 1.05D + rand.nextDouble() * 0.45D;
                 double vx = dir.x * speed + (rand.nextDouble() - 0.5D) * 0.32D;
                 double vy = dir.y * speed + (rand.nextDouble() - 0.5D) * 0.28D;
                 double vz = dir.z * speed + (rand.nextDouble() - 0.5D) * 0.32D;
-                serverLevel.sendParticles(ParticleTypes.FLAME, mouth.x, mouth.y, mouth.z, 0, vx, vy, vz, 1.0D);
+                serverLevel.sendParticles(flame, origin.x, origin.y, origin.z, 0, vx, vy, vz, 1.0D);
             }
 
             for (int i = 0; i < 4; i++) {
                 double vx = dir.x * 1.05D + (rand.nextDouble() - 0.5D) * 0.35D;
                 double vy = dir.y * 1.05D + (rand.nextDouble() - 0.5D) * 0.3D + 0.08D;
                 double vz = dir.z * 1.05D + (rand.nextDouble() - 0.5D) * 0.35D;
-                serverLevel.sendParticles(ParticleTypes.LAVA, mouth.x, mouth.y, mouth.z, 0, vx, vy, vz, 1.0D);
-                serverLevel.sendParticles(ParticleTypes.LARGE_SMOKE, mouth.x, mouth.y, mouth.z, 0, vx * 0.75D, vy * 0.75D, vz * 0.75D, 1.0D);
+                serverLevel.sendParticles(glob, origin.x, origin.y, origin.z, 0, vx, vy, vz, 1.0D);
+                serverLevel.sendParticles(ParticleTypes.LARGE_SMOKE, origin.x, origin.y, origin.z, 0, vx * 0.75D, vy * 0.75D, vz * 0.75D, 1.0D);
             }
 
             if (this.breathSubTicks % 2 == 0) {
-                Vec3 end = mouth.add(dir.scale(16.0D));
+                Vec3 end = origin.add(dir.scale(VolcanicSerpentBreath.BREATH_RANGE));
                 HitResult hit = serverLevel.clip(new ClipContext(
-                        mouth,
+                        origin,
                         end,
                         ClipContext.Block.COLLIDER,
                         ClipContext.Fluid.ANY,
@@ -1130,14 +1523,14 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 ));
                 Vec3 impactPos = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : end;
 
-                double maxDist = Math.max(2.0D, impactPos.distanceTo(mouth));
+                double maxDist = Math.max(2.0D, impactPos.distanceTo(origin));
                 for (double d = 3.0D; d < maxDist; d += 3.5D) {
-                    Vec3 pt = mouth.add(dir.scale(d));
+                    Vec3 pt = origin.add(dir.scale(d));
                     double swirlAngle = (this.breathSubTicks * 0.7D) + d;
                     double ox = Math.cos(swirlAngle) * 0.7D;
                     double oz = Math.sin(swirlAngle) * 0.7D;
                     serverLevel.sendParticles(
-                            ParticleTypes.FLAME,
+                            flame,
                             pt.x + ox, pt.y + (rand.nextDouble() - 0.5D) * 0.8D, pt.z + oz,
                             2, 0.35D, 0.35D, 0.35D, 0.08D
                     );
@@ -1145,15 +1538,15 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
                 if (hit.getType() != HitResult.Type.MISS && this.breathSubTicks % 4 == 0) {
                     serverLevel.sendParticles(ParticleTypes.EXPLOSION, impactPos.x, impactPos.y + 0.3D, impactPos.z, 1, 0.3D, 0.3D, 0.3D, 0.0D);
-                    serverLevel.sendParticles(ParticleTypes.FLAME, impactPos.x, impactPos.y + 0.3D, impactPos.z, 10, 1.0D, 0.6D, 1.0D, 0.14D);
-                    serverLevel.sendParticles(ParticleTypes.LAVA, impactPos.x, impactPos.y + 0.3D, impactPos.z, 6, 0.8D, 0.5D, 0.8D, 0.12D);
+                    serverLevel.sendParticles(flame, impactPos.x, impactPos.y + 0.3D, impactPos.z, 10, 1.0D, 0.6D, 1.0D, 0.14D);
+                    serverLevel.sendParticles(glob, impactPos.x, impactPos.y + 0.3D, impactPos.z, 6, 0.8D, 0.5D, 0.8D, 0.12D);
                 }
             }
         }
 
-        private void applyBreathConeDamage(Vec3 mouth, Vec3 dir) {
-            double range = 16.0D;
-            AABB sweepBox = new AABB(mouth, mouth.add(dir.scale(range))).inflate(3.5D);
+        private void applyBreathConeDamage(Vec3 origin, Vec3 dir, boolean phaseTwo) {
+            double range = VolcanicSerpentBreath.BREATH_RANGE;
+            AABB sweepBox = new AABB(origin, origin.add(dir.scale(range))).inflate(3.5D);
 
             List<LivingEntity> candidates = this.serpent.level().getEntitiesOfClass(
                     LivingEntity.class,
@@ -1163,7 +1556,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
             for (LivingEntity entity : candidates) {
                 Vec3 center = entity.position().add(0.0D, entity.getBbHeight() * 0.5D, 0.0D);
-                Vec3 toEntity = center.subtract(mouth);
+                Vec3 toEntity = center.subtract(origin);
                 double dist = toEntity.length();
                 if (dist > range) {
                     continue;
@@ -1175,7 +1568,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 }
 
                 HitResult blockHit = this.serpent.level().clip(new ClipContext(
-                        mouth,
+                        origin,
                         center,
                         ClipContext.Block.COLLIDER,
                         ClipContext.Fluid.NONE,
@@ -1186,16 +1579,84 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 }
 
                 entity.hurt(this.serpent.damageSources().mobAttack(this.serpent), 5.0F);
-                entity.setSecondsOnFire(4);
+                if (phaseTwo) {
+                    // 青いブレス：燃やす代わりに弱体化を付与
+                    this.applyDebuffs(entity);
+                } else {
+                    entity.setSecondsOnFire(4);
+                }
             }
         }
+
+        // 第二形態の弱体化(攻撃力低下 + 移動速度低下)
+        private void applyDebuffs(LivingEntity victim) {
+            if (!victim.isAlive()) {
+                return;
+            }
+            victim.addEffect(new MobEffectInstance(MobEffects.WEAKNESS,
+                    VolcanicSerpentBreath.DEBUFF_DURATION, VolcanicSerpentBreath.WEAKNESS_AMPLIFIER), this.serpent);
+            victim.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN,
+                    VolcanicSerpentBreath.DEBUFF_DURATION, VolcanicSerpentBreath.SLOWNESS_AMPLIFIER), this.serpent);
+        }
+
+        // 青い極太ビーム：発射中は5tickごとに、breath ボーンから伸びる線上をまとめて判定する
+        private void tickBeamFire(Vec3 origin, Vec3 dir) {
+            if ((this.breathSubTicks - BREATH_START) % VolcanicSerpentBreath.BEAM_DAMAGE_INTERVAL != 0) {
+                return;
+            }
+
+            HitResult blockHit = this.serpent.level().clip(new ClipContext(
+                    origin,
+                    origin.add(dir.scale(VolcanicSerpentBreath.BEAM_RANGE)),
+                    ClipContext.Block.COLLIDER,
+                    ClipContext.Fluid.NONE,
+                    this.serpent
+            ));
+            Vec3 end = blockHit.getLocation();
+            if (blockHit.getType() == HitResult.Type.BLOCK) {
+                this.spawnBeamImpact(end.subtract(dir.scale(0.08D)));
+            }
+            if (origin.distanceToSqr(end) < 1.0E-6D) {
+                return;
+            }
+
+            double radius = VolcanicSerpentBreath.BEAM_RADIUS;
+            float damage = (float) this.serpent.getAttributeValue(Attributes.ATTACK_DAMAGE)
+                    * VolcanicSerpentBreath.BEAM_DAMAGE_SCALE;
+            List<LivingEntity> victims = this.serpent.level().getEntitiesOfClass(
+                    LivingEntity.class,
+                    new AABB(origin, end).inflate(radius),
+                    this.serpent::isValidAttackTarget
+            );
+            for (LivingEntity victim : victims) {
+                AABB expanded = victim.getBoundingBox().inflate(radius);
+                if (!expanded.contains(origin) && expanded.clip(origin, end).isEmpty()) {
+                    continue;
+                }
+                victim.hurt(this.serpent.damageSources().mobAttack(this.serpent), damage);
+                this.applyDebuffs(victim);
+                this.spawnBeamImpact(victim.position().add(0.0D, victim.getBbHeight() * 0.5D, 0.0D));
+            }
+        }
+
+        private void spawnBeamImpact(Vec3 pos) {
+            if (!(this.serpent.level() instanceof ServerLevel serverLevel)) {
+                return;
+            }
+            serverLevel.sendParticles(ParticleTypes.EXPLOSION, pos.x, pos.y, pos.z, 1, 0.0D, 0.0D, 0.0D, 0.0D);
+            serverLevel.sendParticles(ParticleTypes.SOUL_FIRE_FLAME, pos.x, pos.y, pos.z, 14, 0.5D, 0.5D, 0.5D, 0.12D);
+            serverLevel.sendParticles(ParticleTypes.SNOWFLAKE, pos.x, pos.y, pos.z, 8, 0.5D, 0.5D, 0.5D, 0.1D);
+            serverLevel.playSound(null, pos.x, pos.y, pos.z,
+                    SoundEvents.GENERIC_EXPLODE, SoundSource.HOSTILE, 0.6F, 1.5F);
+        }
+
 
         // --------------------------------------------------
         // 4. 狙いを定めた5tick後直線状に突進する攻撃（液体外では重力適用）
         // --------------------------------------------------
         private void tickCharge(LivingEntity target) {
             // tick 0..4 (計5tick): ターゲットへ素早く向き直って狙いを定める
-            if (this.ticks < 5) {
+            if (this.attackTimer < CHARGE_AIM_TICKS) {
                 this.serpent.setAttackState(ATTACK_CHARGE_AIM);
                 this.serpent.faceTargetSmoothly(target, 60.0F, 40.0F);
                 this.serpent.setDeltaMovement(this.serpent.getDeltaMovement().scale(0.5D));
@@ -1215,7 +1676,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
             double dashSpeed = inFluid ? 1.6D : 1.45D;
 
             // 5tick目：直線突進の方向をロックして発射
-            if (this.ticks == 5) {
+            if (this.attackTimer == CHARGE_AIM_TICKS) {
                 Vec3 toTarget = target.position().add(0.0D, target.getBbHeight() * 0.45D, 0.0D)
                         .subtract(this.serpent.position().add(0.0D, 1.0D, 0.0D));
                 if (toTarget.lengthSqr() < 1.0E-4D) {
@@ -1229,7 +1690,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
                 this.chargeDir = dir;
                 this.serpent.setAttackState(ATTACK_CHARGE_DASH);
-                this.serpent.chargeCooldown = 100 + this.serpent.getRandom().nextInt(60);
+                this.serpent.chargeCooldown = (this.serpent.isPhaseTwo() ? 70 : 100) + this.serpent.getRandom().nextInt(60);
                 this.serpent.setDeltaMovement(this.chargeDir.scale(dashSpeed));
 
                 this.serpent.level().playSound(
@@ -1252,7 +1713,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 this.serpent.setDeltaMovement(this.chargeDir.scale(dashSpeed));
             } else {
                 this.serpent.setNoGravity(false);
-                if (this.ticks > 5) {
+                if (this.attackTimer > CHARGE_AIM_TICKS) {
                     double currentVy = this.serpent.getDeltaMovement().y;
                     this.serpent.setDeltaMovement(
                             this.chargeDir.x * dashSpeed,
@@ -1292,8 +1753,8 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
                 }
             }
 
-            if (this.ticks >= 8 && this.serpent.horizontalCollision) {
-                this.ticks = 25;
+            if (this.attackTimer >= 8 && this.serpent.horizontalCollision) {
+                this.attackTimer = CHARGE_END;
             }
         }
 
@@ -1312,7 +1773,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
 
                 boolean nearSurface = !this.serpent.isInFluid()
                         || !isSerpentFluid(this.serpent.level(), this.serpent.blockPosition().above(2));
-                if (nearSurface || this.ticks >= 28) {
+                if (nearSurface || this.attackTimer >= JUMP_ASCEND_TIMEOUT) {
                     this.ascendingForJump = false;
                     this.beginJumpBiteLaunch();
                 }
@@ -1322,7 +1783,7 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
             this.jumpSubTicks++;
             this.serpent.faceTargetSmoothly(target, 15.0F, 15.0F);
 
-            if (this.jumpSubTicks == 17) {
+            if (this.jumpSubTicks == JUMP_BITE_HIT) {
                 this.performBiteDamage(target, 1.25F, 1.35D);
             }
         }
@@ -1330,7 +1791,6 @@ public class VolcanicSerpentEntity extends Boss_Monster implements GeoEntity, Ne
         private void beginJumpBiteLaunch() {
             this.jumpSubTicks = 0;
             this.serpent.setAttackState(ATTACK_JUMP_BITE);
-            this.serpent.triggerAnim("attack_controller", "attack1");
             this.serpent.jumpBiteCooldown = 80 + this.serpent.getRandom().nextInt(50);
 
             LivingEntity target = this.serpent.getTarget();

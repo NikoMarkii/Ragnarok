@@ -14,5 +14,8 @@ public class VolcanicSerpentRenderer
     public VolcanicSerpentRenderer(EntityRendererProvider.Context context) {
         super(context, new VolcanicSerpentHeadModel());
         this.shadowRadius = 2.0F;
+        // 発光(第二形態で青)とビーム
+        addRenderLayer(new VolcanicSerpentGlowLayer<>(this, VolcanicSerpentEntity::isPhaseTwo, e -> -1));
+        addRenderLayer(new VolcanicSerpentBeamLayer(this));
     }
 }

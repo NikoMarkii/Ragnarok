@@ -79,6 +79,11 @@
 					"pivot": [0, 20, 23]
 				},
 				{
+					"name": "breath",
+					"parent": "head",
+					"pivot": [0, 13, -39.45507]
+				},
+				{
 					"name": "tail",
 					"parent": "all",
 					"pivot": [0, 20, 130.3],

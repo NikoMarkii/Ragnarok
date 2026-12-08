@@ -146,6 +146,13 @@ public class Ragnarok_mainItems {
                     0x800000,
                     new Item.Properties()
             ));
+    public static final RegistryObject<Item> VOLCANIC_SERPENT_SPAWN_EGG = ITEMS.register("voicanic_serpent_spawn_egg",
+            () -> new ForgeSpawnEggItem(
+                    RagnarokEntities.VOLCANIC_SERPENT,
+                    0x696969,
+                    0xff8c00,
+                    new Item.Properties()
+            ));
 
     public static final RegistryObject<Item> GHOST_WIZARD_SPAWN_EGG = ITEMS.register("ghost_wizard_spawn_egg",
             () -> new ForgeSpawnEggItem(
