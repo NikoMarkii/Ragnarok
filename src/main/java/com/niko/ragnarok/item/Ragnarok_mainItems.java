@@ -94,6 +94,8 @@ public class Ragnarok_mainItems {
                     0x000000, // エッグ本体の色
                     0x9932cc, // 模様の色
                     new Item.Properties()));
+    public static final RegistryObject<Item> METAL_GENERAL_SPAWN_EGG = ITEMS.register("metal_general_spawn_egg",
+            () -> new ForgeSpawnEggItem(RagnarokEntities.METAL_GENERAL, 0x273638, 0x19d8dc, new Item.Properties()));
 
     public static final RegistryObject<Item> FAIRY_SPAWN_EGG = ITEMS.register("fairy_spawn_egg",
             () -> new ForgeSpawnEggItem(

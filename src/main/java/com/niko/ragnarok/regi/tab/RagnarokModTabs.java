@@ -68,6 +68,7 @@ public class RagnarokModTabs {
                                 output.accept(Ragnarok_mainItems.DINOCAMPUS_SPAWN_EGG.get());
                                 output.accept(Ragnarok_mainItems.VOLCANIC_SERPENT_SPAWN_EGG.get());
                                 output.accept(Ragnarok_mainItems.ENDER_SOLDIER_SPAWN_EGG.get());
+                                output.accept(Ragnarok_mainItems.METAL_GENERAL_SPAWN_EGG.get());
                                 output.accept(Ragnarok_mainItems.T_LEX_SPAWN_EGG.get());
                                 output.accept(Ragnarok_mainItems.FAIRY_SPAWN_EGG.get());
                                 output.accept(Ragnarok_mainItems.CASSOWARY_SPAWN_EGG.get());

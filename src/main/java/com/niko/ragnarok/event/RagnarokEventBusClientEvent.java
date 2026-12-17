@@ -23,6 +23,7 @@ import net.minecraftforge.client.event.EntityRenderersEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraft.client.renderer.entity.ThrownItemRenderer;
+import com.niko.ragnarok.entity.geckolib_entity.model.renderer.MetalGeneralRenderer;
 
 @Mod.EventBusSubscriber(modid = Ragnarok.MOD_ID,bus = Mod.EventBusSubscriber.Bus.MOD,value = Dist.CLIENT)
 public class RagnarokEventBusClientEvent {
@@ -35,6 +36,7 @@ public class RagnarokEventBusClientEvent {
         event.registerEntityRenderer(RagnarokEntities.MINI_GROOT.get(), MiniGrootRenderer::new);
         event.registerEntityRenderer(RagnarokEntities.MAGIC_GOLEM.get(),MagicGolemRenderer::new);
         event.registerEntityRenderer(RagnarokEntities.ENDER_SOLDIER.get(), EnderSoldierRenderer::new);
+        event.registerEntityRenderer(RagnarokEntities.METAL_GENERAL.get(), MetalGeneralRenderer::new);
         event.registerEntityRenderer(RagnarokEntities.FAIRY.get(), FairyRenderer::new);
         event.registerEntityRenderer(RagnarokEntities.CASSOWARY.get(), CassowaryRenderer::new);
         event.registerEntityRenderer(RagnarokEntities.GRADIUS.get(), GradiusRenderer::new);

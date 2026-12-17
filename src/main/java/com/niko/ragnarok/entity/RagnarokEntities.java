@@ -6,6 +6,7 @@ import com.niko.ragnarok.entity.costom.*;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.*;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.DinocampusEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.GradiusEntity;
+import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.MetalGeneralEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.Volcanic_Serpent.VolcanicSerpentEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.Volcanic_Serpent.VolcanicSerpentPartEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Fairy.FairyEntity;
@@ -168,6 +169,11 @@ public class RagnarokEntities {
                     .updateInterval(1)
                     .build("sakubot")
             );
+
+    public static final RegistryObject<EntityType<MetalGeneralEntity>> METAL_GENERAL =
+            ENTITY_TYPES.register("metal_general", () -> EntityType.Builder.of(MetalGeneralEntity::new, MobCategory.MONSTER)
+                    .sized(3F, 6.7F).clientTrackingRange(64).updateInterval(1).build("metal_general"));
+
 
     public static final RegistryObject<EntityType<VolcanicSerpentEntity>>
             VOLCANIC_SERPENT = ENTITY_TYPES.register(

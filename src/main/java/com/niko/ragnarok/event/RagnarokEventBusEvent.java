@@ -6,6 +6,7 @@ import com.niko.ragnarok.entity.costom.*;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.*;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.DinocampusEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.GradiusEntity;
+import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.MetalGeneralEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.Volcanic_Serpent.VolcanicSerpentEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Boss.Volcanic_Serpent.VolcanicSerpentPartEntity;
 import com.niko.ragnarok.entity.geckolib_entity.Costom.Fairy.FairyEntity;
@@ -43,6 +44,7 @@ public class RagnarokEventBusEvent {
                 Magic_Golem.createAttributes().build());
         event.put(RagnarokEntities.ENDER_SOLDIER.get(),
                 EnderSoldierEntity.createAttributes().build());
+        event.put(RagnarokEntities.METAL_GENERAL.get(), MetalGeneralEntity.createAttributes().build());
         event.put(RagnarokEntities.FAIRY.get(),
                 FairyEntity.createAttributes().build());
         event.put(RagnarokEntities.CASSOWARY.get(),

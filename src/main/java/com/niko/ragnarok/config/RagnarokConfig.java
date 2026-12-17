@@ -26,7 +26,8 @@ public final class RagnarokConfig {
                 id("gradius"), new Stats(builder, "gradius", 500, 18, 12, 21, 50),
                 id("dinocampus"), new Stats(builder, "dinocampus", 450, 28, 15, 21, 50),
                 id("galeos"), new Stats(builder, "galeos", 200, 10, 10, 21, 10),
-                id("ender_soldier"), new Stats(builder, "ender_soldier", 200, 18, 15, 21, 10));
+                id("ender_soldier"), new Stats(builder, "ender_soldier", 200, 18, 15, 21, 10),
+                id("metal_general"), new Stats(builder, "metal_general", 700, 18, 20, 21, 0));
         builder.pop();
         SPEC = builder.build();
     }
@@ -105,4 +106,5 @@ public final class RagnarokConfig {
             }
         }
     }
+
 }
