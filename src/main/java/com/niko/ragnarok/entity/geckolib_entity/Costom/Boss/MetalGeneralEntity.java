@@ -2,8 +2,16 @@ package com.niko.ragnarok.entity.geckolib_entity.Costom.Boss;
 
 import com.niko.ragnarok.entity.Boss_Monster;
 import com.niko.ragnarok.entity.others.MetalGeneralBeam;
-import com.niko.ragnarok.entity.others.HumanoidMachineCombatBrain;
-import com.niko.ragnarok.entity.others.HumanoidMachineNavigation;
+import com.niko.ragnarok.entity.others.CPU.BossCpuAction;
+import com.niko.ragnarok.entity.others.CPU.BossCpuActionSpec;
+import com.niko.ragnarok.entity.others.CPU.BossCpuPrediction;
+import com.niko.ragnarok.entity.others.CPU.BossCpuAdapter;
+import com.niko.ragnarok.entity.others.CPU.BossCpuController;
+import com.niko.ragnarok.entity.others.CPU.BossCpuMovementSystem;
+import com.niko.ragnarok.entity.others.CPU.BossCpuProfile;
+import com.niko.ragnarok.entity.others.CPU.BossCpuResourceSystem;
+import com.niko.ragnarok.entity.others.CPU.BossCpuSituation;
+import com.niko.ragnarok.entity.others.CPU.BossCpuWanderSystem;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
@@ -16,12 +24,6 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.world.entity.ai.goal.Goal;
-import net.minecraft.world.entity.ai.goal.FloatGoal;
-import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
-import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
-import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
-import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -38,6 +40,7 @@ import software.bernie.geckolib.util.GeckoLibUtil;
 
 import java.util.List;
 import java.util.EnumSet;
+import java.util.Set;
 import org.joml.Vector3f;
 
 /** Server-authoritative combat state machine: only one movement/attack state may own a tick. */
@@ -51,31 +54,36 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
     private static final RawAnimation WALK = RawAnimation.begin().thenLoop("walk");
     private static final RawAnimation DEATH = RawAnimation.begin().thenPlayAndHold("death");
     private static final double PREFERRED_RANGE = 16.0D;
-    private static final double MELEE_RANGE = 10.0D;
+    private static final double MELEE_RANGE = 14.0D;
     private static final double BOOST_ENGAGE_RANGE = 14.0D;
     private static final double FAR_WEAPON_RANGE = 22.0D;
-    // ---- ブースト挙動(速度の単位は ブロック/tick) ----
-    // ステップ/バックステップ: ACのクイックブースト風。初速が最大で、指数減衰しながら滑る
-    private static final double STEP_DISTANCE = 10.0D;      // ステップ1回の総移動距離
-    private static final double BACKSTEP_DISTANCE = 8.0D;   // バックステップの総移動距離
-    private static final double STEP_DECAY = 0.87D;         // 毎tickの速度保持率(小さいほど鋭く止まる)
-    private static final int STEP_STARTUP_TICKS = 2;        // ステップの予備動作(0で完全即発進)
-    // ブーストダッシュ: 2tickの溜めのあと一気に巡航速度へ到達する
+
+
+    private static final double STEP_DISTANCE = 10.0D;
+    private static final double BACKSTEP_DISTANCE = 8.0D;
+    private static final double STEP_DECAY = 0.87D;
+    private static final int STEP_STARTUP_TICKS = 2;
+
     private static final double BD_TOP_SPEED = 0.85D;
-    private static final double BD_HOMING = 0.08D;          // 毎tickの誘導強度(0で直進)
-    // 終了後の慣性スライド(BOOST_END中に毎tick掛かる)
-    private static final double BOOST_SLIDE_DECAY = 0.78D;
-    // BDの回り込み軌道(遠いほど大きく弧を描き、近づくと真っ直ぐ寄る)
+    private static final double BD_HOMING = 0.08D;
+
+    private static final int BOOST_END_TICKS = 15;
+    private static final double BOOST_END_ANIMATION_SPEED = 10.0D / BOOST_END_TICKS;
+    private static final int ANIMATION_TRANSITION_TICKS = 6;
+
     private static final double BD_ARC_ANGLE_DEG = 35.0D;
     private static final double BD_ARC_RANGE = 14.0D;
-    private static final double ORBIT_SPEED = 0.10D;
-    private static final double NAVIGATION_APPROACH_SPEED = 0.28D;
-    private static final double NAVIGATION_ACCELERATION = 0.22D;
-    private static final double NAVIGATION_OBSTACLE_JUMP = 0.42D;
-    private static final int NAVIGATION_OBSTACLE_BYPASS_TICKS = 18;
-    private static final double MOBILE_FIRE_RANGE = 30.0D;
+    private static final double ORBIT_SPEED = 0.16D;
+    private static final double CPU_APPROACH_SPEED = 0.28D;
+    private static final double CPU_MOVEMENT_RESPONSE = 0.22D;
+    private static final double CPU_OBSTACLE_JUMP = 0.42D;
+    private static final int CPU_OBSTACLE_BYPASS_TICKS = 18;
+    /** Walks where it faces (forward-only walk animation); no more sideways sliding. */
+    private static final BossCpuMovementSystem.Style CPU_MOVE_STYLE = BossCpuMovementSystem.Style.heading(7.0F, 0.15D);
+    /** Idle patrol around the home anchor: radius, speed, turn rate, jump strength, pause range (ticks). */
+    private static final BossCpuWanderSystem.Settings WANDER =
+            new BossCpuWanderSystem.Settings(24.0D, 0.10D, 4.0F, CPU_OBSTACLE_JUMP, 40, 140);
     private static final double BACKSTEP_TRIGGER_RANGE = 3.5D;
-    private static final double BACKSTEP_CHANCE = .35D;
     private static final int BOOST_STARTUP_TICKS = 2;
     private static final int BOOST_CAPACITY = 100;
     private static final int BOOST_DURATION_TICKS = 60;
@@ -89,22 +97,27 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
     private static final int FAR_VOLLEYS_BEFORE_APPROACH = 2;
     private static final int BACKSTEP_DURATION_TICKS = 40;
     private static final int BACKSTEP_COOLDOWN_TICKS = 45;
-    private static final int MOBILE_FIRE_COOLDOWN_TICKS = 35;
-    private static final HumanoidMachineCombatBrain.Profile CPU_PROFILE = new HumanoidMachineCombatBrain.Profile(
-            MELEE_RANGE, PREFERRED_RANGE, 0.40D, 6, PLAYER_RECOVERY_TICKS, 8,
-            0.90D, 0.85D, 0.78D, 0.55D, 0.75D, 0.18D, 0.60D);
+    private static final int TARGET_RETALIATION_TICKS = 40;
+    private static final BossCpuProfile CPU_PROFILE = new BossCpuProfile(
+            PREFERRED_RANGE, MELEE_RANGE, 64.0D, 0.90D, 0.85D, 0.78D,
+            0.75D, 0.40D, 0.90D, 0.60D, 0.18D, 100, BossCpuProfile.Difficulty.NORMAL);
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
+    private final BossCpuResourceSystem cpuResources = new BossCpuResourceSystem(BOOST_CAPACITY);
+    private final MetalGeneralCombatController combatController = new MetalGeneralCombatController();
     private Action action = Action.IDLE;
-    private int actionTick, boost, hurtMark;
+    private int actionTick, hurtMark;
     private int previousAnimationAction = -1;
     private int previousLeftShotTick = -1, previousRightShotTick = -1;
-    private boolean needsBoostRecovery;
 
     public MetalGeneralEntity(EntityType<? extends Monster> type, Level level) {
         super(type, level);
         this.xpReward = 50;
-        this.boost = BOOST_CAPACITY;
         this.hurtMark = Integer.MIN_VALUE / 2;
+    }
+
+    @Override public void aiStep() {
+        super.aiStep();
+        if (!level().isClientSide && isAlive()) combatController.tick();
     }
 
     @Override public void tick() {
@@ -160,24 +173,14 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         entityData.define(BEAM_DIRECTION, new Vector3f(0, 0, 1));
     }
     @Override protected void registerGoals() {
-        goalSelector.addGoal(0, new FloatGoal(this));
-        goalSelector.addGoal(1, new MetalGeneralAttackGoal());
-        goalSelector.addGoal(2, new WaterAvoidingRandomStrollGoal(this, 0.8D));
-        goalSelector.addGoal(3, new LookAtPlayerGoal(this, Player.class, 12.0F));
-        targetSelector.addGoal(1, new HurtByTargetGoal(this) {
-            @Override public boolean canUse() {
-                return isCombatTarget(MetalGeneralEntity.this.getLastHurtByMob()) && super.canUse();
-            }
-        });
-        targetSelector.addGoal(2, new NearestAttackableTargetGoal<>(this, Player.class, 10, true, false,
-                candidate -> !(candidate instanceof Player player) || (!player.isCreative() && !player.isSpectator())));
+        // Combat and target decisions are owned by BossCpuController; vanilla goals stay empty.
     }
 
     @Override public boolean hurt(DamageSource source, float amount) {
         boolean hurt = super.hurt(source, amount);
         if (hurt && !level().isClientSide && source.getEntity() instanceof LivingEntity attacker
                 && isCombatTarget(attacker)) {
-            setTarget(attacker);
+            combatController.cpu.notifyDamage(attacker, amount);
             hurtMark = tickCount;
         }
         return hurt;
@@ -189,10 +192,6 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
     }
 
     private static boolean isAttack(Action a) { return a.ordinal() >= Action.SLASH_1.ordinal() && a.ordinal() <= Action.FULL_BURST.ordinal(); }
-    private static boolean isRangedAttack(Action a) {
-        return a == Action.BACKPACK_FIRE || a == Action.WAIST_LEFT || a == Action.WAIST_RIGHT
-                || a == Action.WAIST_PAIR || a == Action.FULL_BURST;
-    }
     private static boolean isBoost(Action a) { return a == Action.DODGE_LEFT || a == Action.DODGE_RIGHT || a == Action.BOOST_FORWARD || a == Action.BOOST_BACK; }
     private void setAction(Action next) {
         if (action == next) return;
@@ -220,6 +219,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
     @Override public boolean isDeadOrDying() { return super.isDeadOrDying(); }
     @Override public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
         controllers.add(new AnimationController<>(this, "locomotion", 6, state -> {
+            state.getController().transitionLength(ANIMATION_TRANSITION_TICKS);
             Action current = getAction();
             if (!isAlive() || current == Action.DEATH) return PlayState.STOP;
             if (isAttack(current) || isBoost(current) || current == Action.BOOST_END || current == Action.RECOVER) {
@@ -230,7 +230,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         controllers.add(new AnimationController<>(this, "combat", 4, state -> {
             Action current = getAction();
             AnimationController<?> controller = state.getController();
-            controller.transitionLength(isRangedAttack(current) ? 0 : 4);
+            controller.transitionLength(ANIMATION_TRANSITION_TICKS);
             if (current == Action.DEATH || isDeadOrDying()) {
                 if (previousAnimationAction != Action.DEATH.ordinal()) controller.forceAnimationReset();
                 previousAnimationAction = Action.DEATH.ordinal();
@@ -246,13 +246,14 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                 controller.forceAnimationReset();
                 previousAnimationAction = current.ordinal();
             }
-            controller.setAnimationSpeed(1.0D);
+            controller.setAnimationSpeed(current == Action.BOOST_END ? BOOST_END_ANIMATION_SPEED : 1.0D);
             RawAnimation combatAnimation = isBoost(current)
                     ? RawAnimation.begin().thenLoop(current.animation)
                     : RawAnimation.begin().thenPlay(current.animation);
             return state.setAndContinue(combatAnimation);
         }));
         controllers.add(new AnimationController<>(this, "mobile_left_weapon", 0, state -> {
+            state.getController().transitionLength(ANIMATION_TRANSITION_TICKS);
             int tick = getMobileLeftTick();
             if (tick < 0) { previousLeftShotTick = -1; return PlayState.STOP; }
             if (previousLeftShotTick < 0) state.getController().forceAnimationReset();
@@ -260,6 +261,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             return state.setAndContinue(RawAnimation.begin().thenPlay("beam1"));
         }));
         controllers.add(new AnimationController<>(this, "mobile_right_weapon", 0, state -> {
+            state.getController().transitionLength(ANIMATION_TRANSITION_TICKS);
             int tick = getMobileRightTick();
             if (tick < 0) { previousRightShotTick = -1; return PlayState.STOP; }
             if (previousRightShotTick < 0) state.getController().forceAnimationReset();
@@ -270,13 +272,23 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
     @Override public AnimatableInstanceCache getAnimatableInstanceCache() { return cache; }
     @Override public void addAdditionalSaveData(CompoundTag tag) {
         super.addAdditionalSaveData(tag);
-        tag.putInt("MetalBoost", boost);
-        tag.putBoolean("MetalNeedsBoostRecovery", needsBoostRecovery);
+        tag.putInt("MetalBoost", cpuResources.current());
+        tag.putBoolean("MetalNeedsBoostRecovery", cpuResources.recoveryRequired());
+        Vec3 home = combatController.wander.anchor();
+        if (home != null) {
+            tag.putDouble("MetalHomeX", home.x);
+            tag.putDouble("MetalHomeY", home.y);
+            tag.putDouble("MetalHomeZ", home.z);
+        }
     }
     @Override public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
-        boost = tag.contains("MetalBoost") ? tag.getInt("MetalBoost") : BOOST_CAPACITY;
-        needsBoostRecovery = tag.getBoolean("MetalNeedsBoostRecovery") || boost <= 0;
+        int boost = tag.contains("MetalBoost") ? tag.getInt("MetalBoost") : BOOST_CAPACITY;
+        cpuResources.setCurrent(boost, tag.getBoolean("MetalNeedsBoostRecovery") || boost <= 0);
+        if (tag.contains("MetalHomeX")) {
+            combatController.wander.setAnchor(new Vec3(tag.getDouble("MetalHomeX"),
+                    tag.getDouble("MetalHomeY"), tag.getDouble("MetalHomeZ")));
+        }
     }
 
     public enum Action {
@@ -285,23 +297,15 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         final String animation; Action(String animation) { this.animation = animation; }
     }
 
-    private enum MovementIntent { NONE, APPROACH, ORBIT }
-
-    /** Gradius-style single owner for Metal General's movement and combat state machine. */
-    private final class MetalGeneralAttackGoal extends Goal {
+    /** Boss-specific ability adapter for the shared CPU controller. */
+    private final class MetalGeneralCombatController implements BossCpuAdapter {
         private int actionDuration;
-        private int attackCooldown;
-        private int dodgeCooldown;
-        private int backstepCooldown;
-        private int mobileFireCooldown;
-        private int targetSwitchCooldown;
         private int meleeComboStep = 1;
         private int rangeBand = -1;
         private int volleysAtRange;
         private boolean hitThisSwing;
         private boolean enraged;
         private boolean nextWaistLeft = true;
-        private boolean nextMobileShotLeft = true;
         private boolean swingConnected;
         private boolean cautious;
         private int bdArcSide = 1;
@@ -309,103 +313,118 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         private Vec3 boostDir = Vec3.ZERO;
         private double boostPeak;
         private double boostSpeedCurrent;
-        private MovementIntent movementIntent = MovementIntent.NONE;
-        private final HumanoidMachineNavigation combatNavigation = new HumanoidMachineNavigation();
-        private final HumanoidMachineCombatBrain cpuBrain = new HumanoidMachineCombatBrain();
-        private HumanoidMachineCombatBrain.OpponentRead opponentRead =
-                new HumanoidMachineCombatBrain.OpponentRead(false, false, false, false, 0);
+        private double boostEndInitialSpeed;
+        private final BossCpuController cpu = new BossCpuController();
+        private final BossCpuMovementSystem movement = new BossCpuMovementSystem();
+        private final BossCpuWanderSystem wander = new BossCpuWanderSystem();
+        private int phase;
+        private BossCpuPrediction prediction = BossCpuPrediction.NONE;
+        private boolean beamHitTarget;
 
-        private MetalGeneralAttackGoal() { setFlags(EnumSet.of(Flag.MOVE, Flag.LOOK)); }
+        @Override public net.minecraft.world.entity.Mob owner() { return MetalGeneralEntity.this; }
+        @Override public BossCpuProfile profile() { return CPU_PROFILE; }
+        @Override public LivingEntity currentTarget() { return getTarget(); }
+        @Override public void setTarget(LivingEntity target) { MetalGeneralEntity.this.setTarget(target); }
+        @Override public LivingEntity recentAttacker() {
+            return tickCount - hurtMark <= TARGET_RETALIATION_TICKS ? getLastHurtByMob() : null;
+        }
+        @Override public java.util.function.Predicate<LivingEntity> targetable() {
+            return candidate -> isCombatTarget(candidate)
+                    && (candidate instanceof Player || candidate == getLastHurtByMob());
+        }
+        @Override public BossCpuResourceSystem resources() { return cpuResources; }
+        @Override public boolean incomingThreat(LivingEntity target) { return hasIncomingProjectile(target); }
+        @Override public boolean recentHitReaction() { return tickCount - hurtMark <= 4; }
 
-        private void tickCombatGoal() {
-            if (isDeadOrDying()) { stopMobileWeapons(); setAction(Action.DEATH); return; }
-            LivingEntity target = getTarget();
-            if (!isCombatTarget(target) || distanceToSqr(target) > 64 * 64) {
-                if (target != null) setTarget(null);
-                resetCombatForNoTarget();
-                return;
-            }
-            if (attackCooldown > 0) attackCooldown--;
-            if (dodgeCooldown > 0) dodgeCooldown--;
-            if (backstepCooldown > 0) backstepCooldown--;
-            if (targetSwitchCooldown > 0) targetSwitchCooldown--;
-            updateMobileWeapons(target);
-            if (!needsBoostRecovery && boost < BOOST_CAPACITY
-                    && action != Action.DODGE_LEFT && action != Action.DODGE_RIGHT && action != Action.BOOST_FORWARD && action != Action.BOOST_BACK) boost++;
-            boolean nowEnraged = getHealth() <= getMaxHealth() * .35F;
-            if (nowEnraged && !enraged) {
-                playSound(SoundEvents.ENDER_DRAGON_GROWL, 1.3F, 1.2F);
-                boost = BOOST_CAPACITY;          // 覚醒: ゲージ全回復
-                needsBoostRecovery = false;
-            }
-            enraged = nowEnraged;
+        private void tick() {
+            wander.anchorIfAbsent(position());
+            cpu.tick(this);
+        }
 
-            if (targetSwitchCooldown == 0 && switchToFlankingPlayer(target)) {
-                target = getTarget();
-                targetSwitchCooldown = 100;
-                cpuBrain.resetTargetRead();
-            }
+        @Override public boolean actionLocked() {
+            return isAttack(action) || isBoost(action) || action == Action.BOOST_END || action == Action.RECOVER;
+        }
 
-            opponentRead = cpuBrain.observe(
-                    target.getAttackAnim(0.0F) > 0.20F, target.onGround(), CPU_PROFILE);
-
-            if (isAttack(action)) {
-                movementIntent = MovementIntent.NONE;
-                advanceAction(target);
-                return;
-            }
-            if (isBoost(action) || action == Action.BOOST_END || action == Action.RECOVER) return;
-
-            double distance = distanceTo(target);
-            double gauge = boost / (double) BOOST_CAPACITY;
-            double engageRange = BOOST_ENGAGE_RANGE + (gauge > .8D ? 4.0D : 0.0D); // ゲージ満タンなら強気に突っ込む
-            cautious = gauge < .4D && !enraged;                                    // ゲージ少なめなら着地して様子見
-            if (boost <= 0 && onGround()) {
-                needsBoostRecovery = true;
-                setAction(Action.RECOVER);
-                stopMoving();
-                movementIntent = MovementIntent.NONE;
-                return;
-            }
-
-            double meleeReach = MELEE_RANGE;
-            int backstepCost = BACKSTEP_DURATION_TICKS
-                    * BOOST_COST_PER_TICK;
-            int band = distance > FAR_WEAPON_RANGE ? 2 : distance > BOOST_ENGAGE_RANGE ? 1 : 0;
+        @Override public Set<BossCpuAction> availableActions(BossCpuSituation situation, int phase) {
+            prediction = situation.prediction();
+            tickPassiveState(situation.target());
+            EnumSet<BossCpuAction> available = EnumSet.noneOf(BossCpuAction.class);
+            int band = rangeBand(situation.distance());
             if (band != rangeBand) { rangeBand = band; volleysAtRange = 0; }
-            boolean canRanged = attackCooldown == 0 && !isMobileBeamActive()
+            if (cpuResources.recoveryRequired() && onGround()) available.add(BossCpuAction.RECOVER);
+            if (cpuResources.ready(BossCpuResourceSystem.Cooldown.ATTACK)
+                    && situation.distance() <= MELEE_RANGE) available.add(BossCpuAction.MELEE);
+            if (cpuResources.ready(BossCpuResourceSystem.Cooldown.ATTACK) && !isMobileBeamActive()
                     && ((band == 2 && volleysAtRange < FAR_VOLLEYS_BEFORE_APPROACH)
-                    || (band == 1 && volleysAtRange < 1));
-            boolean canBoost = attackCooldown == 0 && !isMobileBeamActive() && boost >= boostCost(BOOST_DURATION_TICKS)
-                    && ((opponentRead.recovering() && distance <= engageRange + 5.0D && distance > meleeReach + 1.0D)
-                    || (!cautious && (distance <= engageRange || volleysAtRange > 0) && distance > meleeReach + 1.0D));
-            boolean canBackstep = attackCooldown > 2 && !opponentRead.recovering() && backstepCooldown == 0
-                    && distance <= BACKSTEP_TRIGGER_RANGE && boost >= backstepCost
-                    && random.nextFloat() < BACKSTEP_CHANCE;
-            boolean projectileThreat = hasIncomingProjectile(target);
-            boolean canDodge = dodgeCooldown == 0 && boost >= dodgeCost()
-                    && (distance <= DODGE_REACTION_RANGE || projectileThreat);
-            double dodgeChance = projectileThreat ? 0.90D : enraged ? 0.85D : CPU_PROFILE.dodgeChance();
-            HumanoidMachineCombatBrain.Intent intent = cpuBrain.choose(
-                    new HumanoidMachineCombatBrain.Situation(distance, gauge, false, false,
-                            canDodge, canBackstep, attackCooldown == 0 && distance <= meleeReach,
-                            canRanged, canBoost,
-                            tickCount - hurtMark <= 4, projectileThreat, dodgeChance),
-                    opponentRead, CPU_PROFILE, random);
+                    || (band == 1 && volleysAtRange < 1))) available.add(BossCpuAction.RANGED);
 
-            switch (intent) {
-                case EVADE -> {
-                    movementIntent = MovementIntent.NONE;
-                    beginDodge();
-                    return;
-                }
-                case BACKSTEP -> {
-                    movementIntent = MovementIntent.NONE;
-                    beginBackstep(target);
-                    return;
-                }
+            double gauge = cpuResources.fraction();
+            double engageRange = BOOST_ENGAGE_RANGE + (gauge > .8D ? 4.0D : 0.0D);
+            cautious = gauge < .4D && !enraged;
+            if (cpuResources.current() >= boostCost(BOOST_DURATION_TICKS)
+                    && cpuResources.ready(BossCpuResourceSystem.Cooldown.ATTACK) && !isMobileBeamActive()
+                    && ((situation.targetRecovering() && situation.distance() <= engageRange + 5.0D
+                    && situation.distance() > MELEE_RANGE + 1.0D)
+                    || (!cautious && (situation.distance() <= engageRange || volleysAtRange > 0)
+                    && situation.distance() > MELEE_RANGE + 1.0D))) available.add(BossCpuAction.BOOST);
+            if (cpuResources.ready(BossCpuResourceSystem.Cooldown.BACKSTEP)
+                    && situation.distance() <= BACKSTEP_TRIGGER_RANGE
+                    && cpuResources.current() >= BACKSTEP_DURATION_TICKS * BOOST_COST_PER_TICK) {
+                available.add(BossCpuAction.BACKSTEP);
+            }
+            if (cpuResources.ready(BossCpuResourceSystem.Cooldown.EVADE)
+                    && cpuResources.current() >= dodgeCost()
+                    && (situation.distance() <= DODGE_REACTION_RANGE || situation.incomingThreat())) {
+                available.add(BossCpuAction.EVADE);
+            }
+            return available;
+        }
+
+        /**
+         * Metal General's real numbers. Endlag lives in the ATTACK cooldown and the locked actions, so the
+         * arbiter's extra recovery is zeroed; costs are fractions of the boost gauge.
+         */
+        @Override public BossCpuActionSpec spec(BossCpuAction selected) {
+            BossCpuActionSpec base = BossCpuActionSpec.defaultFor(selected, CPU_PROFILE);
+            double capacity = BOOST_CAPACITY;
+            return switch (selected) {
+                case MELEE -> base.withRecovery(0);
+                case RANGED -> base.withRecovery(0).withCooldown(BossCpuResourceSystem.Cooldown.ATTACK);
+                case BOOST -> base.withRange(MELEE_RANGE + 1.0D, BOOST_ENGAGE_RANGE + 9.0D)
+                        .withCost(boostCost(BOOST_DURATION_TICKS) / capacity)
+                        .withCooldown(BossCpuResourceSystem.Cooldown.ATTACK);
+                case EVADE -> base.withRecovery(0).withCost(dodgeCost() / capacity);
+                case BACKSTEP -> base.withRecovery(0).withRange(0.0D, BACKSTEP_TRIGGER_RANGE * 1.5D)
+                        .withCost(BACKSTEP_DURATION_TICKS * BOOST_COST_PER_TICK / capacity);
+                default -> base;
+            };
+        }
+
+        @Override public Set<BossCpuMovementSystem.Locomotion> locomotionCapabilities() {
+            return EnumSet.of(BossCpuMovementSystem.Locomotion.WALK,
+                    BossCpuMovementSystem.Locomotion.BOOST, BossCpuMovementSystem.Locomotion.JUMP);
+        }
+
+        @Override public void tickLockedAction(BossCpuSituation situation, int phase) {
+            prediction = situation.prediction();
+            tickPassiveState(situation.target());
+            if (isRangedAttack(action) && actionTick >= MetalGeneralBeam.START_TICK + 5
+                    && situation.attackTelegraph() && cpuResources.ready(BossCpuResourceSystem.Cooldown.EVADE)
+                    && cpuResources.current() >= dodgeCost()
+                    && random.nextFloat() < (enraged ? .50F : .25F)) {
+                cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.ATTACK, ATTACK_COOLDOWN_TICKS);
+                execute(BossCpuAction.EVADE, situation, phase);
+                return;
+            }
+            advanceAction(situation.target());
+        }
+
+        @Override public void execute(BossCpuAction selected, BossCpuSituation situation, int phase) {
+            LivingEntity target = situation.target();
+            switch (selected) {
+                case EVADE -> beginDodge();
+                case BACKSTEP -> beginBackstep(target);
                 case MELEE -> {
-                    movementIntent = MovementIntent.NONE;
                     stopMobileWeapons();
                     beginAttack(switch (meleeComboStep) {
                         case 2 -> Action.SLASH_2;
@@ -413,10 +432,9 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                         default -> Action.SLASH_1;
                     });
                     meleeComboStep = meleeComboStep % 3 + 1;
-                    return;
                 }
                 case RANGED -> {
-                    movementIntent = MovementIntent.NONE;
+                    int band = rangeBand(situation.distance());
                     Action shot = band == 2 ? Action.BACKPACK_FIRE
                             : enraged && random.nextFloat() < .20F ? Action.FULL_BURST
                             : random.nextFloat() < .30F ? Action.WAIST_PAIR
@@ -424,44 +442,84 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                     if (shot == Action.WAIST_LEFT || shot == Action.WAIST_RIGHT) nextWaistLeft = !nextWaistLeft;
                     beginAttack(shot);
                     volleysAtRange++;
-                    return;
                 }
                 case BOOST -> {
-                    if (beginEngageBoost(target)) {
-                        movementIntent = MovementIntent.NONE;
-                        volleysAtRange = 0;
-                        return;
-                    }
+                    if (beginEngageBoost(target)) volleysAtRange = 0;
                 }
-                case RECOVER, CONTINUE_ACTION -> { return; }
-                case APPROACH, ORBIT -> {
-                    movementIntent = distance > meleeReach ? MovementIntent.APPROACH : MovementIntent.ORBIT;
+                case RECOVER -> {
+                    cpuResources.beginRecovery();
+                    setAction(Action.RECOVER);
+                    stopMoving();
                 }
+                default -> { }
             }
         }
 
-        private void resetCombatForNoTarget() {
+        @Override public void move(BossCpuMovementSystem.Command command,
+                                   BossCpuSituation situation, int phase) {
+            if (command.locomotion() == BossCpuMovementSystem.Locomotion.BOOST) {
+                if (beginEngageBoost(situation.target())) return;
+                command = new BossCpuMovementSystem.Command(command.intent(),
+                        BossCpuMovementSystem.Locomotion.WALK);
+            }
+            cautious = cpuResources.fraction() < .4D && !enraged;
+            movement.execute(MetalGeneralEntity.this, situation.target(), situation, CPU_PROFILE,
+                    command, CPU_APPROACH_SPEED, ORBIT_SPEED, CPU_MOVEMENT_RESPONSE,
+                    CPU_OBSTACLE_JUMP, CPU_OBSTACLE_BYPASS_TICKS, locomotionCapabilities(), random,
+                    CPU_MOVE_STYLE);
+        }
+
+        @Override public void onNoTarget() {
             stopMobileWeapons();
-            stopMoving();
-            setAction(Action.IDLE);
-            movementIntent = MovementIntent.NONE;
-            cpuBrain.resetTargetRead();
+            if (isAttack(action) || isBoost(action) || action == Action.BOOST_END) setAction(Action.IDLE);
+            if (cpuResources.recoveryRequired()) {
+                cpuResources.restore(2);
+                if (cpuResources.current() >= cpuResources.capacity()) cpuResources.refill();
+            } else {
+                cpuResources.regenerate(1);
+            }
+            if (action == Action.RECOVER) {
+                advanceAction(null);
+            } else {
+                wander.tick(MetalGeneralEntity.this, WANDER);
+            }
             rangeBand = -1;
             volleysAtRange = 0;
         }
 
-        private void tickMovementPhase() {
-            LivingEntity target = getTarget();
-            if (target == null || !target.isAlive()) return;
-            if (isBoost(action) || action == Action.BOOST_END || action == Action.RECOVER) {
-                advanceAction(target);
-            } else if (action == Action.IDLE && movementIntent != MovementIntent.NONE) {
-                moveToCombatRange(target, distanceTo(target));
-            } else {
-                getNavigation().stop();
+        @Override public void onTargetChanged(LivingEntity previous, LivingEntity next) {
+            if (next != null) wander.interrupt();
+            rangeBand = -1;
+            volleysAtRange = 0;
+        }
+
+        @Override public void onPhaseChanged(int previousPhase, int nextPhase) {
+            phase = nextPhase;
+            boolean phaseEnraged = nextPhase >= 2;
+            if (phaseEnraged && !enraged) {
+                playSound(SoundEvents.ENDER_DRAGON_GROWL, 1.3F, 1.2F);
+                cpuResources.refill();
+            }
+            enraged = phaseEnraged;
+        }
+
+        private void tickPassiveState(LivingEntity target) {
+            updateMobileWeapons(target);
+            if (!isBoost(action)) cpuResources.regenerate(1);
+            if (cpuResources.current() <= 0 && onGround() && !cpuResources.recoveryRequired()) {
+                cpuResources.beginRecovery();
             }
         }
 
+        private int rangeBand(double distance) {
+            return distance > FAR_WEAPON_RANGE ? 2 : distance > BOOST_ENGAGE_RANGE ? 1 : 0;
+        }
+
+        private boolean isRangedAttack(Action current) {
+            return current == Action.BACKPACK_FIRE || current == Action.WAIST_LEFT
+                    || current == Action.WAIST_RIGHT || current == Action.WAIST_PAIR
+                    || current == Action.FULL_BURST;
+        }
         private boolean hasIncomingProjectile(LivingEntity target) {
             Vec3 center = getBoundingBox().getCenter();
             AABB scan = getBoundingBox().inflate(18.0D);
@@ -481,9 +539,8 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         }
 
         private void updateMobileWeapons(LivingEntity target) {
-            if (mobileFireCooldown > 0) mobileFireCooldown--;
-            double distance = distanceTo(target);
-            if (distance <= MELEE_RANGE) {
+            if (isBoost(action) || action == Action.BOOST_END
+                    || getDeltaMovement().horizontalDistanceSqr() > .01D) {
                 stopMobileWeapons();
                 return;
             }
@@ -505,18 +562,6 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                     && (rightTick - MetalGeneralBeam.MOBILE_START_TICK) % 3 == 0) {
                 damageMobileBeam(rightTick, false);
             }
-
-            if (mobileFireCooldown > 0 || isAttack(action) || action == Action.RECOVER || action == Action.DEATH) return;
-            boolean moving = isBoost(action) || getNavigation().isInProgress()
-                    || getDeltaMovement().horizontalDistanceSqr() > .01D;
-            if (!moving || distance > MOBILE_FIRE_RANGE) return;
-
-            entityData.set(MOBILE_LEFT_TICK, nextMobileShotLeft ? 0 : -1);
-            entityData.set(MOBILE_RIGHT_TICK, nextMobileShotLeft ? -1 : 0);
-            nextMobileShotLeft = !nextMobileShotLeft;
-            mobileFireCooldown = MOBILE_FIRE_COOLDOWN_TICKS;
-            trackBeam(target);
-            playSound(SoundEvents.BEACON_POWER_SELECT, .75F, 2.0F);
         }
 
         private void stopMobileWeapons() {
@@ -546,24 +591,18 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             }
         }
 
-        private void moveToCombatRange(LivingEntity target, double distance) {
-            combatNavigation.tick(MetalGeneralEntity.this, target, distance, PREFERRED_RANGE, MELEE_RANGE,
-                    ORBIT_SPEED, NAVIGATION_APPROACH_SPEED, NAVIGATION_ACCELERATION,
-                    NAVIGATION_OBSTACLE_BYPASS_TICKS, NAVIGATION_OBSTACLE_JUMP, cautious);
-        }
-
         private boolean beginEngageBoost(LivingEntity target) {
             int duration = BOOST_DURATION_TICKS;
             int cost = boostCost(duration);
-            if (boost < cost) return false;
+            if (cpuResources.current() < cost) return false;
 
             double distance = distanceTo(target);
             bdArcSide = random.nextBoolean() ? 1 : -1;
             double arc = Math.toRadians(BD_ARC_ANGLE_DEG) * bdArcSide
                     * Mth.clamp((distance - MELEE_RANGE) / BD_ARC_RANGE, 0.0D, 1.0D);
             Vec3 toward = target.position().subtract(position()).multiply(1, 0, 1).normalize()
-                    .yRot((float) arc);                                       // 回り込み軌道
-            // 近いほど少し控えめな巡航速度にして、突き抜けを防ぐ
+                    .yRot((float) arc);
+
             double speed = BD_TOP_SPEED * Mth.clamp(distance / PREFERRED_RANGE, 0.6D, 1.0D);
             beginBoost(Action.BOOST_FORWARD, toward, duration, speed);
             return true;
@@ -581,10 +620,8 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
         }
 
         private void beginDodge() {
-            cpuBrain.consumeThreatWindow();
-            getNavigation().stop();
             LivingEntity lockOn = getTarget();
-            if (lockOn != null) faceTarget(lockOn, 180.0F); // ステップは常にロックオン方向を向いてから出す
+            if (lockOn != null) faceTarget(lockOn, 180.0F);
             dodgeFacing = getYRot();
             Action dodge = random.nextBoolean() ? Action.DODGE_LEFT : Action.DODGE_RIGHT;
             Vec3 forward = getLookAngle().multiply(1, 0, 1).normalize();
@@ -593,7 +630,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             int duration = DODGE_DURATION_TICKS;
             double speed = impulsePeak(STEP_DISTANCE, duration - STEP_STARTUP_TICKS);
             beginBoost(dodge, side, duration, speed);
-            dodgeCooldown = DODGE_COOLDOWN_TICKS;
+            cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.EVADE, DODGE_COOLDOWN_TICKS);
             hurtMark = Integer.MIN_VALUE / 2;
             playSound(SoundEvents.PLAYER_ATTACK_SWEEP, .8F, 1.35F);
         }
@@ -603,7 +640,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             int duration = BACKSTEP_DURATION_TICKS;
             double speed = impulsePeak(BACKSTEP_DISTANCE, duration - STEP_STARTUP_TICKS);
             beginBoost(Action.BOOST_BACK, away, duration, speed);
-            backstepCooldown = BACKSTEP_COOLDOWN_TICKS;
+            cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.BACKSTEP, BACKSTEP_COOLDOWN_TICKS);
         }
 
         private void faceDirection(Vec3 direction, float maxTurn) {
@@ -617,37 +654,34 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             faceDirection(target.getEyePosition().subtract(getEyePosition()), maxTurn);
         }
 
-        /** 初速peakから毎tick STEP_DECAY で減衰して、ticks後までの総移動距離がdistanceになる初速を求める。 */
         private double impulsePeak(double distance, int ticks) {
             int n = Math.max(1, ticks);
             return distance * (1.0D - STEP_DECAY) / (1.0D - Math.pow(STEP_DECAY, n));
         }
 
         private int boostCost(int duration) {
-            return duration * BOOST_COST_PER_TICK / (enraged ? 2 : 1); // 覚醒中はゲージ消費半分
+            return duration * BOOST_COST_PER_TICK / (enraged ? 2 : 1);
         }
 
         private int dodgeCost() { return boostCost(DODGE_DURATION_TICKS); }
 
         private void beginBoost(Action next, Vec3 direction, int duration, double speed) {
             setAction(next); actionDuration = duration;
-            boost = Math.max(0, boost - boostCost(duration));
-            if (boost == 0) needsBoostRecovery = true;
-            getNavigation().stop();
+            cpuResources.spend(boostCost(duration));
             boostDir = direction.normalize();
-            boostPeak = speed * (enraged ? 1.15D : 1.0D);                                 // 覚醒: 機動力アップ
+            boostPeak = speed * (enraged ? 1.15D : 1.0D);
             boostSpeedCurrent = 0.0D;
             setDeltaMovement(0.0D, getDeltaMovement().y, 0.0D);
         }
         private void beginAttack(Action selected) {
-            setAction(selected); actionTick = 0; hitThisSwing = false; swingConnected = false;
+            setAction(selected); actionTick = 0; hitThisSwing = false; swingConnected = false; beamHitTarget = false;
             entityData.set(ACTION_TICK, 0);
             LivingEntity target = getTarget();
             if (target != null) {
-                Vec3 aim = target.getEyePosition().subtract(getEyePosition()).normalize();
+                Vec3 aim = aimPoint(target).subtract(getEyePosition()).normalize();
                 entityData.set(BEAM_DIRECTION, new Vector3f((float)aim.x, (float)aim.y, (float)aim.z));
             }
-            getNavigation().stop(); setDeltaMovement(getDeltaMovement().multiply(.2, 1, .2));
+            setDeltaMovement(0.0D, getDeltaMovement().y, 0.0D);
         }
 
         private void advanceAction(LivingEntity target) {
@@ -667,7 +701,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                     return;
                 }
                 if (action == Action.BOOST_FORWARD) {
-                    // 2tickの溜めから最大速度へ一気に加速。BD中の誘導は維持する
+
                     if (action == Action.BOOST_FORWARD && target != null) {
                         Vec3 want = target.position().subtract(position()).multiply(1.0D, 0.0D, 1.0D);
                         if (want.lengthSqr() > 1.0E-6D) {
@@ -680,7 +714,7 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                     }
                     boostSpeedCurrent = boostPeak;
                 } else {
-                    // ステップ: 初速が最大で指数減衰(QB風)
+
                     boostSpeedCurrent = actionTick == startup + 1 ? boostPeak : boostSpeedCurrent * STEP_DECAY;
                 }
                 Vec3 motion = boostDir.scale(boostSpeedCurrent);
@@ -688,24 +722,29 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                 boolean reachedEngagementRange = action == Action.BOOST_FORWARD && target != null
                         && actionTick >= 5
                         && distanceTo(target) <= MELEE_RANGE + 1.0D;
-                if (actionTick >= actionDuration || reachedEngagementRange) setAction(Action.BOOST_END);
+                if (actionTick >= actionDuration || reachedEngagementRange) {
+                    boostEndInitialSpeed = boostSpeedCurrent;
+                    setAction(Action.BOOST_END);
+                }
                 return;
             }
             if (action == Action.BOOST_END) {
-                // 慣性スライド: 急停止せず速度を減衰させながら滑る
-                boostSpeedCurrent *= BOOST_SLIDE_DECAY;
-                if (boostSpeedCurrent > 0.02D) {
+
+                double remaining = Math.max(0.0D, 1.0D - actionTick / (double) BOOST_END_TICKS);
+                boostSpeedCurrent = boostEndInitialSpeed * remaining;
+                if (boostSpeedCurrent > 0.0D) {
                     Vec3 slide = boostDir.scale(boostSpeedCurrent);
                     setDeltaMovement(slide.x, getDeltaMovement().y, slide.z);
+                } else {
+                    setDeltaMovement(0.0D, getDeltaMovement().y, 0.0D);
                 }
-                if (actionTick >= 10) setAction(Action.IDLE);
+                if (actionTick >= BOOST_END_TICKS) setAction(Action.IDLE);
                 return;
             }
             if (action == Action.RECOVER) {
                 stopMoving();
                 if (actionTick >= BOOST_RECOVERY_TICKS) {
-                    boost = BOOST_CAPACITY;
-                    needsBoostRecovery = false;
+                    cpuResources.refill();
                     setAction(Action.IDLE);
                 }
                 return;
@@ -722,14 +761,6 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             if (action == Action.BACKPACK_FIRE || action == Action.WAIST_LEFT || action == Action.WAIST_RIGHT || action == Action.WAIST_PAIR || action == Action.FULL_BURST) {
                 faceTarget(target, 12.0F);
                 trackBeam(target);
-                if (actionTick >= MetalGeneralBeam.START_TICK + 5 && opponentRead.attackTelegraph()
-                        && dodgeCooldown == 0 && boost >= dodgeCost()
-                        && random.nextFloat() < (enraged ? .50F : .25F)) {
-                    attackCooldown = ATTACK_COOLDOWN_TICKS;
-                    cpuBrain.recordExecuted(HumanoidMachineCombatBrain.Intent.EVADE);
-                    beginDodge();                // 射撃をステップでキャンセル
-                    return;
-                }
                 if (MetalGeneralBeam.isFiring(action, actionTick) && (actionTick - MetalGeneralBeam.START_TICK) % MetalGeneralBeam.DAMAGE_INTERVAL == 0) {
                     damageAlongBeam();
                 }
@@ -739,8 +770,16 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
             }
         }
 
+        /** Lead the beam using the CPU's position-history prediction (scaled by difficulty and target agility). */
+        private Vec3 aimPoint(LivingEntity target) {
+            if (!prediction.isValid() || prediction.position().distanceToSqr(target.position()) > 4.0D) {
+                return target.getEyePosition();
+            }
+            return prediction.leadPosition(6.0D).add(0.0D, target.getEyeHeight(), 0.0D);
+        }
+
         private void trackBeam(LivingEntity target) {
-            Vec3 desired = target.getEyePosition().subtract(getEyePosition()).normalize();
+            Vec3 desired = aimPoint(target).subtract(getEyePosition()).normalize();
             Vec3 current = getBeamDirection();
             Vec3 next = current.scale(.88D).add(desired.scale(.12D)).normalize();
             entityData.set(BEAM_DIRECTION, new Vector3f((float)next.x, (float)next.y, (float)next.z));
@@ -787,43 +826,32 @@ public class MetalGeneralEntity extends Boss_Monster implements GeoEntity {
                     double t = Math.max(0.0D, Math.min(1.0D, victim.getBoundingBox().getCenter().subtract(origin).dot(segment) / segment.lengthSqr()));
                     Vec3 closest = origin.add(segment.scale(t));
                     if (victim.getBoundingBox().inflate(MetalGeneralBeam.RADIUS).contains(closest)
-                            && victim.hurt(damageSources().mobAttack(MetalGeneralEntity.this), (float)damage)) hitThisPulse.add(victim);
+                            && victim.hurt(damageSources().mobAttack(MetalGeneralEntity.this), (float)damage)) {
+                        hitThisPulse.add(victim);
+                        if (victim == getTarget()) beamHitTarget = true;
+                    }
                 }
             }
         }
 
         private void finishAttack() {
             boolean slash = action == Action.SLASH_1 || action == Action.SLASH_2 || action == Action.SLASH_3;
+            cpu.reportAttackResult(slash ? BossCpuAction.MELEE : BossCpuAction.RANGED,
+                    slash ? swingConnected : beamHitTarget);
             double scale = enraged ? .65D : 1.0D;
             if (slash && swingConnected && action != Action.SLASH_3) {
-                attackCooldown = 2;                                          // 命中: 即次段へ連携
+                cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.ATTACK, 2);
             } else if (slash) {
-                attackCooldown = (int)(ATTACK_COOLDOWN_TICKS * 2 * scale);   // 空振り・締めは硬直
+                cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.ATTACK,
+                        (int)(ATTACK_COOLDOWN_TICKS * 2 * scale));
                 meleeComboStep = 1;
             } else {
-                attackCooldown = (int)(ATTACK_COOLDOWN_TICKS * scale);
+                cpuResources.setCooldown(BossCpuResourceSystem.Cooldown.ATTACK,
+                        (int)(ATTACK_COOLDOWN_TICKS * scale));
             }
             setAction(Action.IDLE);
         }
-        private void stopMoving() { combatNavigation.stop(MetalGeneralEntity.this, .3D); }
-        @Override public boolean canUse() {
-            LivingEntity target = getTarget();
-            return isCombatTarget(target);
-        }
 
-        @Override public boolean canContinueToUse() {
-            return canUse() && !isDeadOrDying();
-        }
-
-        @Override public boolean requiresUpdateEveryTick() { return true; }
-
-        @Override public void tick() {
-            tickCombatGoal();
-            tickMovementPhase();
-        }
-
-        @Override public void stop() {
-            if (getTarget() == null || !getTarget().isAlive()) resetCombatForNoTarget();
-        }
+        private void stopMoving() { movement.stop(MetalGeneralEntity.this, .3D); }
     }
 }

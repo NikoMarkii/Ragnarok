@@ -22,8 +22,8 @@ public final class MetalGeneralBeam {
     public static final int MOBILE_END_TICK = 10;
     public static final int DAMAGE_INTERVAL = 5;
     public static final double RANGE = 32.0D;
-    public static final double RADIUS = 0.9D;
-    public static final double VISUAL_RADIUS = 1.0D;
+    public static final double RADIUS = 1.5D;
+    public static final double VISUAL_RADIUS = 1.5D;
     private static final Map<String, JsonObject> BONES = loadBones();
     private static final Map<String, JsonObject> ANIMATIONS = loadAnimations();
     private MetalGeneralBeam() {}
